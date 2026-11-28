@@ -1,0 +1,16 @@
+[package]
+name = "xdns-wire"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "DNS messages as bytes and as values, without any network: names, records, EDNS options and service bindings, read strictly and written with compression"
+license = "MIT"
+repository = "https://github.com/kirklin/xdns"
+keywords = ["dns", "message", "edns", "svcb", "parser"]
+categories = ["network-programming", "parser-implementations", "encoding"]
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints.rust]
+missing_docs = "warn"

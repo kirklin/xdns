@@ -1,0 +1,19 @@
+[workspace]
+members = ["wire"]
+
+[package]
+name = "xdns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A DNS resolver that follows the resolvers of the host as they change: every record type, a cache that serves stale answers, UDP, TCP, TLS, HTTPS and QUIC to the resolvers, and a small server, on any runtime or none"
+license = "MIT"
+repository = "https://github.com/kirklin/xdns"
+keywords = ["dns", "resolver", "doh", "dot", "doq"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+xdns-wire = { path = "wire", version = "0.1.0" }
+
+[lints.rust]
+missing_docs = "warn"
