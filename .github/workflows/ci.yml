@@ -80,7 +80,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Each feature alone
         run: |
-          for feature in "" tokio async-io hostnet tcpip dot doh doq doh3; do
+          for feature in "" tokio async-io hostnet resolved tcpip dot doh doq doh3; do
             cargo clippy --locked --no-default-features --features "$feature" --lib -- -D warnings
           done
       - name: Documentation

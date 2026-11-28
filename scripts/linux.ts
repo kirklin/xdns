@@ -1,6 +1,7 @@
 // Runs the tests on Linux inside a container: the tests of the workspace, the resolver against
 // Knot DNS and BIND over every transport they have, the server asked by dig and kdig, and the
-// resolver on a host whose settings are written anew under it.
+// resolver on a host whose settings are written anew under it, in its files and in
+// systemd-resolved.
 //
 //   node scripts/linux.ts                  everything
 //   node scripts/linux.ts peers clients    only these parts, of: tests peers clients
@@ -75,6 +76,15 @@ function main(): void {
     "until kdig @127.0.0.1 -p 5301 +short example.test SOA 2>/dev/null | grep -q ns; do sleep 0.1; done",
     "until kdig @127.0.0.1 -p 5302 +short example.test SOA 2>/dev/null | grep -q ns; do sleep 0.1; done",
     "knotd --version && named -v",
+
+    // systemd-resolved keeps the resolvers of each interface, and is asked over the message
+    // bus of the system. Neither needs the rest of systemd: the directory systemd-resolved
+    // keeps its files in is its own user's, and it is there once it answers.
+    "mkdir -p /run/dbus /run/systemd/resolve",
+    "chown systemd-resolve:systemd-resolve /run/systemd/resolve",
+    "dbus-daemon --system --fork",
+    "/lib/systemd/systemd-resolved 2>/dev/null &",
+    "until resolvectl status >/dev/null 2>&1; do sleep 0.1; done",
   ];
   // The tests that need no network beyond the loopback.
   const tests = [
@@ -115,7 +125,8 @@ function main(): void {
   const script = [...setup, ...(wanted("tests") ? tests : []), ...(wanted("peers") ? peers : []), ...(wanted("clients") ? clients : []), "echo done"].join("\n");
   const result = spawnSync(
     "docker",
-    ["run", "--rm", ...volumes, ...environment, "-w", "/src", image, "bash", "-c", script],
+    // Privileged, so that a test can make an interface of its own.
+    ["run", "--rm", "--privileged", ...volumes, ...environment, "-w", "/src", image, "bash", "-c", script],
     { stdio: "inherit" },
   );
   process.exit(result.status ?? 1);

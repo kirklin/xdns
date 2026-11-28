@@ -25,6 +25,9 @@ async-io = ["dep:async-io", "dep:socket2", "dep:libc"]
 # The resolvers, the search domains and the hosts entries of the host, followed as they
 # change, and queries that leave through the interface a resolver belongs to.
 hostnet = ["dep:hostnet", "dep:resolv-conf"]
+# On a Linux that runs systemd-resolved, the resolvers it keeps for each interface, each for
+# the domains it keeps them for, asked over the message bus of the system.
+resolved = ["hostnet", "hostnet/resolved"]
 # The sockets of a tcpip stack: the resolver and the server on a network that lives in the
 # program.
 tcpip = ["dep:tcpip", "dep:bytes"]
