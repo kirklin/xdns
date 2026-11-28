@@ -226,11 +226,14 @@ async fn a_port_that_nobody_listens_on_is_passed_by_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     assert_eq!(resolver.stats().failures, 1);
 
-    // The same over TCP, where the connection is refused.
+    // The same over TCP, where the connection is refused. Windows sends the SYN of a refused
+    // connection again before it gives up, for about two seconds; that is still well before the
+    // five seconds a server has.
     let resolver = resolver_tcp(closed, address);
     let started = Instant::now();
     assert!(resolver.query("www.example", Type::A).await.unwrap().has_data());
-    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let refused_within = if cfg!(windows) { Duration::from_secs(3) } else { Duration::from_secs(1) };
+    assert!(started.elapsed() < refused_within, "{:?}", started.elapsed());
 }
 
 fn resolver_tcp(first: SocketAddr, second: SocketAddr) -> Resolver {
