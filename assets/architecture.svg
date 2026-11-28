@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 790" width="1320" height="790">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 30px; font-weight: 600; }
+    .name { font-size: 28px; font-weight: 600; }
+    .desc { font-size: 18px; fill: #9a9a9a; }
+    .note { font-size: 17px; fill: #9a9a9a; }
+    .layer { fill: #0e0e0e; stroke: #2e2e2e; stroke-width: 1.5; }
+    .chip { stroke: #fff; stroke-opacity: 0.9; stroke-width: 1.5; }
+    .on-light { fill: #000; font-size: 19px; font-weight: 500; }
+    .on-dark { fill: #fff; font-size: 19px; font-weight: 500; }
+  </style>
+  <rect width="1320" height="790" fill="#000"/>
+
+  <text class="title" x="32" y="48">Architecture</text>
+
+  <rect class="layer" x="32" y="96" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="150">interface</text>
+  <text class="desc" x="64" y="182">resolver API</text>
+  <text class="desc" x="64" y="204">and server</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="386" y="152">Resolver</text>
+    <rect class="chip" x="486" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="572" y="152">Addresses</text>
+    <rect class="chip" x="672" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="758" y="152">serve::Server</text>
+    <rect class="chip" x="858" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="944" y="152">Driver</text>
+    <rect class="chip" x="1044" y="124" width="172" height="56" rx="8" fill="#4F9BF7"/>
+    <text class="on-light" x="1130" y="152">Config</text>
+  </g>
+  <text class="mono note" x="300" y="220">async · try_ · blocking_ · RFC 6724 sorting · RFC 8305 Happy Eyeballs · forwarder</text>
+
+  <rect class="layer" x="32" y="266" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="320">engine</text>
+  <text class="desc" x="64" y="352">sans-I/O</text>
+  <text class="desc" x="64" y="374">state machine</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="386" y="322">scopes</text>
+    <rect class="chip" x="486" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="572" y="322">cache</text>
+    <rect class="chip" x="672" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="758" y="322">serve-stale</text>
+    <rect class="chip" x="858" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="944" y="322">EDNS</text>
+    <rect class="chip" x="1044" y="294" width="172" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="1130" y="322">hosts · names</text>
+  </g>
+  <text class="mono note" x="300" y="390">deterministic seed · search domains · CNAME chasing · backoff · RFC 2308 · 6761 · 8767</text>
+
+  <rect class="layer" x="32" y="436" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="490">transport</text>
+  <text class="desc" x="64" y="522">connections</text>
+  <text class="desc" x="64" y="544">and wire codec</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="370" y="492">UDP · TCP</text>
+    <rect class="chip" x="455" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="525" y="492">DoT</text>
+    <rect class="chip" x="610" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="680" y="492">DoH (H2)</text>
+    <rect class="chip" x="765" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="835" y="492">DoQ</text>
+    <rect class="chip" x="920" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="990" y="492">HTTP/3</text>
+    <rect class="chip" x="1075" y="464" width="141" height="56" rx="8" fill="#F6E3A0"/>
+    <text class="on-light" x="1145" y="492">xdns-wire</text>
+  </g>
+  <text class="mono note" x="300" y="560">multiplexed streams · keepalive · RFC 8467 padding · Age header · zero unsafe</text>
+
+  <rect class="layer" x="32" y="606" width="1256" height="150" rx="14"/>
+  <text class="name" x="64" y="660">io &amp; host</text>
+  <text class="desc" x="64" y="692">runtimes and</text>
+  <text class="desc" x="64" y="714">host settings</text>
+  <g dominant-baseline="central" text-anchor="middle">
+    <rect class="chip" x="300" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="386" y="662">Tokio</text>
+    <rect class="chip" x="486" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="572" y="662">AsyncIo</text>
+    <rect class="chip" x="672" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="758" y="662">Tcpip</text>
+    <rect class="chip" x="858" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="944" y="662">io::Runtime</text>
+    <rect class="chip" x="1044" y="634" width="172" height="56" rx="8" fill="#5C5C5C"/>
+    <text class="on-dark" x="1130" y="662">hostnet</text>
+  </g>
+  <text class="mono note" x="300" y="730">per-interface sockets · route monitoring · resolv.conf · /etc/hosts · custom Runtime</text>
+</svg>

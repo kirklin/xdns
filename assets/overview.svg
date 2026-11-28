@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 500" width="1320" height="500">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 30px; font-weight: 600; }
+    .section { font-size: 21px; }
+    .name { font-size: 22px; font-weight: 600; }
+    .sub { font-size: 15px; }
+    .note { font-size: 16px; fill: #9a9a9a; }
+    .caption { font-size: 22px; font-style: italic; fill: #e6e6e6; }
+    .box { stroke: #fff; stroke-opacity: 0.9; stroke-width: 1.5; }
+    .on-light { fill: #000; }
+    .flow { stroke: #fff; stroke-width: 2; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#fff"/>
+    </marker>
+  </defs>
+  <rect width="1320" height="500" fill="#000"/>
+
+  <text class="title" x="32" y="48">Where it sits</text>
+
+  <g class="section" text-anchor="middle">
+    <text x="242" y="114">Network &amp; host</text>
+    <text x="932" y="114">Your process</text>
+  </g>
+  <line x1="514" y1="86" x2="514" y2="146" stroke="#8a8a8a" stroke-width="2" stroke-dasharray="2 7"/>
+  <line x1="514" y1="336" x2="514" y2="380" stroke="#8a8a8a" stroke-width="2" stroke-dasharray="2 7"/>
+
+  <g text-anchor="middle">
+    <rect class="box" x="64" y="148" width="356" height="92" rx="6" fill="#5C5C5C"/>
+    <text class="name" x="242" y="188">Upstream resolvers</text>
+    <text class="sub" x="242" y="218">UDP · TCP · DoT · DoH · DoQ · HTTP/3</text>
+
+    <rect class="box" x="64" y="264" width="356" height="92" rx="6" fill="#5C5C5C"/>
+    <text class="name" x="242" y="304">Host configuration</text>
+    <text class="sub" x="242" y="334">hostnet · resolv.conf · /etc/hosts</text>
+
+    <rect class="box" x="608" y="164" width="236" height="176" rx="6" fill="#4F9BF7"/>
+    <text class="name on-light" x="726" y="244">xdns</text>
+    <text class="sub on-light" x="726" y="274">engine · cache · transports</text>
+
+    <rect class="box" x="956" y="148" width="300" height="92" rx="6" fill="#5C5C5C"/>
+    <text class="name" x="1106" y="188">Your code</text>
+    <text class="sub" x="1106" y="218">Resolver · lookup_ip · query</text>
+
+    <rect class="box" x="956" y="264" width="300" height="92" rx="6" fill="#5C5C5C"/>
+    <text class="name" x="1106" y="304">DNS clients</text>
+    <text class="sub" x="1106" y="334">serve::Server · UDP · TCP · DoT · DoH</text>
+  </g>
+
+  <g class="flow" marker-end="url(#arrow)">
+    <line x1="602" y1="184" x2="426" y2="184"/>
+    <line x1="426" y1="216" x2="602" y2="216"/>
+    <line x1="426" y1="310" x2="602" y2="310"/>
+
+    <line x1="950" y1="184" x2="850" y2="184"/>
+    <line x1="850" y1="216" x2="950" y2="216"/>
+    <line x1="950" y1="296" x2="850" y2="296"/>
+    <line x1="850" y1="328" x2="950" y2="328"/>
+  </g>
+
+  <g text-anchor="middle">
+    <text class="mono note" x="514" y="172">queries</text>
+    <text class="mono note" x="514" y="240">responses</text>
+    <text class="mono note" x="514" y="298">updates</text>
+    <text class="mono note" x="900" y="172">ask</text>
+    <text class="mono note" x="900" y="240">answers</text>
+    <text class="mono note" x="900" y="284">wire in</text>
+    <text class="mono note" x="900" y="352">wire out</text>
+  </g>
+
+  <text class="caption" x="32" y="426">Tracks host resolvers and routes as networks change, caches answers with serve-stale, and</text>
+  <text class="caption" x="32" y="458">answers both in-process lookups and downstream DNS clients over a single engine.</text>
+</svg>
