@@ -11,6 +11,9 @@ license = "MIT"
 repository = "https://github.com/kirklin/xdns"
 keywords = ["dns", "resolver", "doh", "dot", "doq"]
 categories = ["network-programming", "asynchronous"]
+# What tests a checkout: the scripts that run the tests next to the servers and the clients of
+# others.
+exclude = ["scripts/"]
 
 [features]
 default = ["tokio", "hostnet"]
@@ -87,6 +90,14 @@ required-features = ["tokio", "doh"]
 [[test]]
 name = "public_encrypted"
 required-features = ["tokio", "doh", "doh3"]
+
+[[test]]
+name = "interop"
+required-features = ["tokio", "doh", "doq"]
+
+[[test]]
+name = "host"
+required-features = ["tokio", "hostnet"]
 
 [[test]]
 name = "stack"
