@@ -13,6 +13,9 @@ keywords = ["dns", "resolver", "doh", "dot", "doq"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
+getrandom = "0.4"
+rand_chacha = "0.10"
+siphasher = "1"
 xdns-wire = { path = "wire", version = "0.1.0" }
 
 [lints.rust]
