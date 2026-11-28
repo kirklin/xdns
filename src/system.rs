@@ -210,8 +210,9 @@ mod tests {
         let config = system.config();
         assert_eq!(config.scopes[0], base.scopes[0]);
         assert!(config.scopes[1..].iter().all(|scope| scope.local && !scope.servers.is_empty()));
-        // Every host knows itself by name.
-        let localhost = "localhost".parse().unwrap();
-        assert!(config.hosts.addresses(&localhost).iter().any(std::net::IpAddr::is_loopback), "{:?}", config.hosts.addresses(&localhost));
+        // The hosts entries are those of the file of the system, which may have none: that of
+        // Windows names no host unless someone wrote one into it.
+        let file = std::fs::read(hosts_path()).map(|text| Hosts::parse(&String::from_utf8_lossy(&text))).unwrap_or_default();
+        assert_eq!(config.hosts, file);
     }
 }
