@@ -138,6 +138,15 @@ impl Builder {
         tokio::spawn(driver);
         Ok(resolver)
     }
+
+    /// The resolver, with its driver running on a thread of its own, for a program without a
+    /// runtime: the `blocking_` methods work from any thread, and the others on any runtime.
+    #[cfg(feature = "async-io")]
+    pub fn spawn_thread(self) -> std::io::Result<Resolver> {
+        let (resolver, driver) = self.build(crate::io::AsyncIo)?;
+        std::thread::Builder::new().name("xdns".to_owned()).spawn(move || async_io::block_on(driver))?;
+        Ok(resolver)
+    }
 }
 
 /// A resolver. Its copies ask the same servers and share one cache.

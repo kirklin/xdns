@@ -16,9 +16,15 @@ categories = ["network-programming", "asynchronous"]
 default = ["tokio", "hostnet"]
 # The sockets and timers of Tokio, and a resolver whose driver runs as a task of Tokio.
 tokio = ["dep:tokio", "tokio/net", "tokio/rt", "tokio/time", "dep:socket2"]
+# The sockets and timers of async-io, the reactor of smol and async-std, and a resolver whose
+# driver runs on a thread of its own, for a program without a runtime.
+async-io = ["dep:async-io", "dep:socket2", "dep:libc"]
 # The resolvers, the search domains and the hosts entries of the host, followed as they
 # change, and queries that leave through the interface a resolver belongs to.
 hostnet = ["dep:hostnet", "dep:resolv-conf"]
+# The sockets of a tcpip stack: the resolver and the server on a network that lives in the
+# program.
+tcpip = ["dep:tcpip", "dep:bytes"]
 # Servers that are asked over TLS, and a server that answers over it.
 dot = ["dep:rustls", "dep:rustls-platform-verifier"]
 # Servers that are asked over HTTP/2, and a server that answers over it. Of Tokio it takes the
@@ -30,6 +36,7 @@ doq = ["dot", "dep:quinn"]
 doh3 = ["doq", "dep:h3", "dep:h3-quinn", "dep:http", "dep:bytes"]
 
 [dependencies]
+async-io = { version = "2.6", optional = true }
 bytes = { version = "1.12", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4"
@@ -45,8 +52,12 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-platform-verifier = { version = "0.7.1", optional = true }
 siphasher = "1"
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
+tcpip = { version = "0.2.0", default-features = false, optional = true }
 tokio = { version = "1.54", default-features = false, optional = true }
 xdns-wire = { path = "wire", version = "0.1.0" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.180", optional = true }
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 resolv-conf = { version = "0.7.6", optional = true }
@@ -54,7 +65,8 @@ resolv-conf = { version = "0.7.6", optional = true }
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tcpip = { version = "0.2.0", features = ["tokio"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [[example]]
 name = "forward"
@@ -75,6 +87,14 @@ required-features = ["tokio", "doh"]
 [[test]]
 name = "public_encrypted"
 required-features = ["tokio", "doh", "doh3"]
+
+[[test]]
+name = "stack"
+required-features = ["tokio", "tcpip"]
+
+[[test]]
+name = "threaded"
+required-features = ["async-io"]
 
 [lints.rust]
 missing_docs = "warn"

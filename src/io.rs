@@ -1,7 +1,8 @@
 //! The network and the timers as the library asks for them, so that it runs on any runtime.
 //!
 //! Everything that reaches a server or waits goes through a [`Runtime`]: sockets, connections
-//! and timers. The library comes with one for Tokio; a program gives its own to send through
+//! and timers. The library comes with one for Tokio, one for async-io, the reactor of smol and
+//! async-std, and one for the sockets of a tcpip stack; a program gives its own to send through
 //! sockets of its own making.
 
 use std::io;
@@ -12,9 +13,17 @@ use std::time::Duration;
 pub use crate::sync::BoxFuture;
 use crate::sync::oneshot;
 
+#[cfg(feature = "async-io")]
+mod async_io;
+#[cfg(feature = "tcpip")]
+mod tcpip;
 #[cfg(feature = "tokio")]
 mod tokio;
 
+#[cfg(feature = "async-io")]
+pub use self::async_io::AsyncIo;
+#[cfg(feature = "tcpip")]
+pub use self::tcpip::Tcpip;
 #[cfg(feature = "tokio")]
 pub use self::tokio::Tokio;
 
@@ -142,7 +151,7 @@ pub fn host(name: String) -> BoxFuture<io::Result<Vec<IpAddr>>> {
 }
 
 /// The address of a peer as the system takes it: an IPv6 address of a link says which link.
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "async-io"))]
 fn scoped(mut peer: SocketAddr, link: Option<u32>) -> SocketAddr {
     if let (SocketAddr::V6(peer), Some(link)) = (&mut peer, link)
         && peer.ip().is_unicast_link_local()
@@ -155,7 +164,7 @@ fn scoped(mut peer: SocketAddr, link: Option<u32>) -> SocketAddr {
 
 /// A socket of the system for an address, which does not make its caller wait. With a
 /// `link`, what it sends leaves through that interface, unless it goes to the host itself.
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "async-io"))]
 fn socket(address: SocketAddr, kind: socket2::Type, link: Option<u32>) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(address), kind, None)?;
     socket.set_nonblocking(true)?;
@@ -169,7 +178,7 @@ fn socket(address: SocketAddr, kind: socket2::Type, link: Option<u32>) -> io::Re
 }
 
 /// A UDP socket at `local` for a server.
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "async-io"))]
 fn bound(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = socket(local, socket2::Type::DGRAM, None)?;
     socket.bind(&local.into())?;
@@ -178,7 +187,7 @@ fn bound(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
 
 /// A listener at `local` for a server, which takes its address again right after another
 /// listener has let go of it.
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "async-io"))]
 fn listening(local: SocketAddr) -> io::Result<std::net::TcpListener> {
     let socket = socket(local, socket2::Type::STREAM, None)?;
     #[cfg(unix)]

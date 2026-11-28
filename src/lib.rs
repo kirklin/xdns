@@ -24,8 +24,8 @@
 //!   Whatever drives it brings it questions, answers and the time, and takes from it the
 //!   messages to send. The same seed and the same things going in give the same things coming
 //!   out.
-//! - [`io`]: where the sockets and the timers come from. The library runs on Tokio, and on
-//!   whatever a program implements [`io::Runtime`] for.
+//! - [`io`]: where the sockets and the timers come from. The library runs on Tokio, on
+//!   async-io, on a tcpip stack, and on whatever a program implements [`io::Runtime`] for.
 //! - [`Driver`]: the one future that sends what the engine wants sent. Nothing else in the
 //!   library does any work by itself, and the library starts no task of its own.
 //! - [`Resolver`]: what a program asks. Every question is a future, and has a `try_` form
