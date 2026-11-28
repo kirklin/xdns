@@ -368,6 +368,183 @@ impl Server {
             Poll::Pending
         })
     }
+
+    /// Takes the connections that come to a listener, and answers the queries on them under
+    /// TLS (RFC 7858), until the listener fails. `config` holds the certificate of the
+    /// server; the protocol it offers is set here.
+    #[cfg(feature = "dot")]
+    pub fn serve_tls(&self, listener: Box<dyn Listener>, config: Arc<rustls::ServerConfig>, runtime: Arc<dyn Runtime>) -> impl Future<Output = io::Result<()>> + Send + use<> {
+        let server = self.clone();
+        let mut config = (*config).clone();
+        config.alpn_protocols = vec![b"dot".to_vec()];
+        let config = Arc::new(config);
+        Server::accept(listener, move |stream, peer| {
+            let (server, config, runtime) = (server.clone(), config.clone(), runtime.clone());
+            async move {
+                let stream = crate::transport::tls::TlsStream::server(stream, config)?;
+                server.serve_stream(Box::new(stream), peer, Via::Encrypted, runtime).await
+            }
+        })
+    }
+
+    /// Takes the connections that come to a listener, and answers the queries that come over
+    /// HTTP/2 on them (RFC 8484), until the listener fails: in the body of a POST, or in the
+    /// `dns` parameter of a GET, to the path `path`, which servers have at `/dns-query`.
+    #[cfg(feature = "doh")]
+    pub fn serve_https(&self, listener: Box<dyn Listener>, config: Arc<rustls::ServerConfig>, path: &str, runtime: Arc<dyn Runtime>) -> impl Future<Output = io::Result<()>> + Send + use<> {
+        let server = self.clone();
+        let mut config = (*config).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let (config, path): (Arc<rustls::ServerConfig>, Arc<str>) = (Arc::new(config), Arc::from(path));
+        Server::accept(listener, move |stream, peer| {
+            let (server, config, path, runtime) = (server.clone(), config.clone(), path.clone(), runtime.clone());
+            async move {
+                let stream = crate::transport::tls::TlsStream::server(stream, config)?;
+                http::serve(server, Box::new(stream), peer, path, runtime).await
+            }
+        })
+    }
+}
+
+/// Queries over HTTP/2, as a server takes them.
+#[cfg(feature = "doh")]
+mod http {
+    use ::http::{HeaderValue, Method, Request, Response, StatusCode, header};
+    use bytes::Bytes;
+    use h2::RecvStream;
+    use h2::server::SendResponse;
+
+    use super::*;
+    use crate::transport::http::MEDIA_TYPE;
+    use crate::transport::https::{TokioIo, broken};
+    use crate::wire::Data;
+
+    /// Answers the requests on one connection, any number at a time, until the peer ends it
+    /// or nothing was asked on it for as long as the server keeps a connection.
+    pub(super) async fn serve(server: Server, stream: Box<dyn Stream>, peer: SocketAddr, path: Arc<str>, runtime: Arc<dyn Runtime>) -> io::Result<()> {
+        let mut connection = h2::server::handshake(TokioIo(stream)).await.map_err(broken)?;
+        let mut answering: FuturesUnordered<BoxFuture<()>> = FuturesUnordered::new();
+        let mut idle: Option<BoxFuture<()>> = None;
+        let mut closing = false;
+        poll_fn(|cx| {
+            loop {
+                match connection.poll_accept(cx) {
+                    Poll::Ready(Some(Ok((request, respond)))) => answering.push(Box::pin(answer(server.clone(), request, respond, peer, path.clone()))),
+                    Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(broken(error))),
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                    Poll::Pending => break,
+                }
+            }
+            while let Poll::Ready(Some(())) = answering.poll_next_unpin(cx) {}
+            if !answering.is_empty() {
+                idle = None;
+            } else if !closing && idle.get_or_insert_with(|| runtime.sleep(server.idle)).as_mut().poll(cx).is_ready() {
+                // The peer is told to open no more streams, and the connection ends when
+                // those that are open are through.
+                connection.graceful_shutdown();
+                closing = true;
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// The status alone, for a request that is no query.
+    fn refuse(mut respond: SendResponse<Bytes>, status: StatusCode) {
+        let response = Response::builder().status(status).body(()).expect("a response of a status alone");
+        let _ = respond.send_response(response, true);
+    }
+
+    /// Answers one request.
+    async fn answer(server: Server, request: Request<RecvStream>, mut respond: SendResponse<Bytes>, peer: SocketAddr, path: Arc<str>) {
+        if request.uri().path() != &*path {
+            return refuse(respond, StatusCode::NOT_FOUND);
+        }
+        let query = match *request.method() {
+            Method::POST => {
+                if request.headers().get(header::CONTENT_TYPE).is_none_or(|kind| kind != MEDIA_TYPE) {
+                    return refuse(respond, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                }
+                let mut body = request.into_body();
+                let mut query = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let Ok(chunk) = chunk else { return };
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                    if query.len() + chunk.len() > MAX_MESSAGE {
+                        return refuse(respond, StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    query.extend_from_slice(&chunk);
+                }
+                query
+            }
+            Method::GET => {
+                let encoded = request.uri().query().and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("dns=")));
+                match encoded.and_then(decode) {
+                    Some(query) => query,
+                    None => return refuse(respond, StatusCode::BAD_REQUEST),
+                }
+            }
+            _ => return refuse(respond, StatusCode::METHOD_NOT_ALLOWED),
+        };
+        let Some(response) = server.answer(&query, peer, Via::Encrypted).await else {
+            // A query that gets no answer: the stream is ended without one.
+            return respond.send_reset(h2::Reason::CANCEL);
+        };
+        let mut head = Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, MEDIA_TYPE).header(header::CONTENT_LENGTH, response.len());
+        // Whoever keeps the response on the way keeps it no longer than its records hold
+        // (RFC 8484, section 5.1).
+        if let Some(seconds) = freshness(&response) {
+            head = head.header(header::CACHE_CONTROL, HeaderValue::from_str(&format!("max-age={seconds}")).expect("a number in a header"));
+        }
+        if let Ok(mut body) = respond.send_response(head.body(()).expect("a response with three headers"), false) {
+            let _ = body.send_data(Bytes::from(response), true);
+        }
+    }
+
+    /// For how many seconds a response holds: as long as the shortest-lived record of its
+    /// answer, or without an answer as long as the start of the zone says the absence does.
+    fn freshness(response: &[u8]) -> Option<u32> {
+        let message = Message::parse(response).ok()?;
+        message.answers.iter().map(|record| record.ttl).min().or_else(|| {
+            message.authorities.iter().find_map(|record| match &record.data {
+                Data::Soa(start) => Some(record.ttl.min(start.minimum)),
+                _ => None,
+            })
+        })
+    }
+
+    /// The bytes that a text in base64 with the alphabet for URLs stands for, without padding
+    /// (RFC 4648, section 5; RFC 8484, section 6).
+    pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
+        let value = |digit: u8| match digit {
+            b'A'..=b'Z' => Some(digit - b'A'),
+            b'a'..=b'z' => Some(digit - b'a' + 26),
+            b'0'..=b'9' => Some(digit - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        };
+        let digits = text.as_bytes();
+        // One digit alone holds less than a byte.
+        if digits.len() % 4 == 1 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(digits.len() * 3 / 4);
+        for group in digits.chunks(4) {
+            let mut bits = 0u32;
+            for digit in group {
+                bits = bits << 6 | u32::from(value(*digit)?);
+            }
+            bits <<= 6 * (4 - group.len());
+            // The bits that no byte takes are zero in a text that was written by the rules.
+            if bits.to_be_bytes()[group.len()..].iter().any(|rest| *rest != 0) {
+                return None;
+            }
+            bytes.extend_from_slice(&bits.to_be_bytes()[1..group.len()]);
+        }
+        Some(bytes)
+    }
 }
 
 /// What bytes that reached the server are.
@@ -571,5 +748,216 @@ mod tests {
         });
         let (_, response) = answered(&server, &query(None), Via::Tcp);
         assert_eq!((response.rcode, response.answers.len()), (Rcode::SERVFAIL, 0));
+    }
+}
+
+#[cfg(all(test, feature = "doh", feature = "tokio"))]
+mod http_tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::task::Waker;
+
+    use ::http::{Method, Request, StatusCode, header};
+    use bytes::Bytes;
+
+    use super::http::decode;
+    use super::*;
+    use crate::io::Tokio;
+    use crate::sync::lock;
+    use crate::transport::http::MEDIA_TYPE;
+    use crate::transport::https::TokioIo;
+    use crate::wire::{Data, Name, Record};
+
+    /// One direction of a connection inside the program.
+    #[derive(Default)]
+    struct Pipe {
+        bytes: VecDeque<u8>,
+        closed: bool,
+        reader: Option<Waker>,
+    }
+
+    /// One end of a connection inside the program: what is written here is read at the other
+    /// end.
+    struct End {
+        incoming: Arc<Mutex<Pipe>>,
+        outgoing: Arc<Mutex<Pipe>>,
+    }
+
+    fn connection() -> (End, End) {
+        let (one, other) = (Arc::new(Mutex::new(Pipe::default())), Arc::new(Mutex::new(Pipe::default())));
+        (End { incoming: one.clone(), outgoing: other.clone() }, End { incoming: other, outgoing: one })
+    }
+
+    impl Stream for End {
+        fn poll_read(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+            let mut pipe = lock(&self.incoming);
+            if pipe.bytes.is_empty() && !pipe.closed {
+                pipe.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let len = pipe.bytes.len().min(buffer.len());
+            for (slot, byte) in buffer.iter_mut().zip(pipe.bytes.drain(..len)) {
+                *slot = byte;
+            }
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            let mut pipe = lock(&self.outgoing);
+            pipe.bytes.extend(bytes);
+            if let Some(reader) = pipe.reader.take() {
+                reader.wake();
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut pipe = lock(&self.outgoing);
+            pipe.closed = true;
+            if let Some(reader) = pipe.reader.take() {
+                reader.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for End {
+        fn drop(&mut self) {
+            let mut pipe = lock(&self.outgoing);
+            pipe.closed = true;
+            if let Some(reader) = pipe.reader.take() {
+                reader.wake();
+            }
+        }
+    }
+
+    /// A server over HTTP/2 on a connection inside the program, and what a client sends
+    /// requests with. The server answers every question with one address, except for the
+    /// name `silent.example`, which it does not answer.
+    async fn serving(idle: Duration) -> h2::client::SendRequest<Bytes> {
+        let server = Server::new(|query: Query| async move {
+            if query.question().name == "silent.example".parse::<Name>().unwrap() {
+                return Reply::Drop;
+            }
+            assert_eq!(query.via, Via::Encrypted);
+            let mut response = query.response();
+            response.answers.push(Record::new(query.question().name.clone(), 120, Data::A("192.0.2.1".parse().unwrap())));
+            Reply::Message(response)
+        })
+        .idle(idle);
+        let (client, served) = connection();
+        tokio::spawn(http::serve(server, Box::new(served), "192.0.2.9:4242".parse().unwrap(), Arc::from("/dns-query"), Arc::new(Tokio)));
+        let (sender, carried) = h2::client::handshake(TokioIo(Box::new(client))).await.unwrap();
+        tokio::spawn(async move {
+            let _ = carried.await;
+        });
+        sender
+    }
+
+    fn question(text: &str) -> Vec<u8> {
+        Message::query(Question::new(text.parse().unwrap(), Type::A)).encode().unwrap()
+    }
+
+    /// Sends a request, with a body if it has one, and gives the status, the headers and the
+    /// body of the response.
+    async fn send(sender: &h2::client::SendRequest<Bytes>, request: Request<()>, body: Option<Vec<u8>>) -> Result<(StatusCode, ::http::HeaderMap, Vec<u8>), h2::Error> {
+        let mut sender = sender.clone().ready().await?;
+        let (response, mut stream) = sender.send_request(request, body.is_none())?;
+        if let Some(body) = body {
+            stream.send_data(Bytes::from(body), true)?;
+        }
+        let response = response.await?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            body.flow_control().release_capacity(chunk.len())?;
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, bytes))
+    }
+
+    fn post(path: &str, kind: &str) -> Request<()> {
+        Request::builder().method(Method::POST).uri(format!("https://dns.example{path}")).header(header::CONTENT_TYPE, kind).body(()).unwrap()
+    }
+
+    fn get(path_and_query: &str) -> Request<()> {
+        Request::builder().method(Method::GET).uri(format!("https://dns.example{path_and_query}")).body(()).unwrap()
+    }
+
+    /// Bytes in base64 with the alphabet for URLs, without padding.
+    fn encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut text = String::new();
+        for chunk in bytes.chunks(3) {
+            let bits = u32::from(chunk[0]) << 16 | u32::from(*chunk.get(1).unwrap_or(&0)) << 8 | u32::from(*chunk.get(2).unwrap_or(&0));
+            for index in 0..=chunk.len() {
+                text.push(ALPHABET[(bits >> (18 - 6 * index) & 0x3f) as usize] as char);
+            }
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn a_query_comes_in_the_body_of_a_post_or_in_the_address_of_a_get() {
+        let sender = serving(Duration::from_secs(10)).await;
+        let (status, headers, body) = send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await.unwrap();
+        assert_eq!((status, headers[header::CONTENT_TYPE].to_str().unwrap(), headers[header::CACHE_CONTROL].to_str().unwrap()), (StatusCode::OK, MEDIA_TYPE, "max-age=120"));
+        assert_eq!(headers[header::CONTENT_LENGTH].to_str().unwrap(), body.len().to_string());
+        assert_eq!(Message::parse(&body).unwrap().answers.len(), 1);
+
+        let encoded = encode(&question("www.example"));
+        for address in [format!("/dns-query?dns={encoded}"), format!("/dns-query?other=1&dns={encoded}&more")] {
+            let (status, _, body) = send(&sender, get(&address), None).await.unwrap();
+            assert_eq!((status, Message::parse(&body).unwrap().answers.len()), (StatusCode::OK, 1), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_no_query_gets_the_status_that_says_why() {
+        let sender = serving(Duration::from_secs(10)).await;
+        let status = |request: Request<()>, body: Option<Vec<u8>>| {
+            let sender = sender.clone();
+            async move { send(&sender, request, body).await.unwrap().0 }
+        };
+        assert_eq!(status(post("/elsewhere", MEDIA_TYPE), Some(question("www.example"))).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(post("/dns-query", "text/plain"), Some(question("www.example"))).await, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(status(post("/dns-query", MEDIA_TYPE), Some(vec![0; 70_000])).await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(status(get("/dns-query"), None).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status(get("/dns-query?dns=not%base64"), None).await, StatusCode::BAD_REQUEST);
+        let put = Request::builder().method(Method::PUT).uri("https://dns.example/dns-query").body(()).unwrap();
+        assert_eq!(status(put, Some(question("www.example"))).await, StatusCode::METHOD_NOT_ALLOWED);
+        // A message that is no query gets no response of the DNS, and the request none at all.
+        assert!(send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("silent.example"))).await.is_err());
+        // A message that cannot be read gets a response that says so, as on any transport.
+        let (unread, _, body) = send(&sender, post("/dns-query", MEDIA_TYPE), Some(vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0])).await.unwrap();
+        assert_eq!((unread, Message::parse(&body).unwrap().rcode), (StatusCode::OK, Rcode::FORMERR));
+        // The connection has taken all of that and still answers.
+        assert_eq!(status(post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_connection_nothing_is_asked_on_is_ended() {
+        let sender = serving(Duration::from_millis(100)).await;
+        assert_eq!(send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await.unwrap().0, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await.is_err());
+    }
+
+    #[test]
+    fn the_text_of_a_get_stands_for_bytes() {
+        for (text, bytes) in [("", &b""[..]), ("Zg", b"f"), ("Zm8", b"fo"), ("Zm9v", b"foo"), ("Zm9vYg", b"foob"), ("Zm9vYmE", b"fooba"), ("Zm9vYmFy", b"foobar"), ("-_8", b"\xfb\xff")] {
+            assert_eq!(decode(text).as_deref(), Some(bytes), "{text}");
+            assert_eq!(encode(bytes), text);
+        }
+        // A digit alone, padding, a digit of the other alphabet, bits that no byte takes.
+        for text in ["Z", "Zm9vY", "Zg==", "+/8", "Zh", "Zm9", "Zm 9v"] {
+            assert_eq!(decode(text), None, "{text}");
+        }
     }
 }

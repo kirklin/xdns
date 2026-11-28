@@ -12,9 +12,10 @@
 //! A [`Resolver`] asks the servers the host is set up with, each through the interface the
 //! host has it for, with the search domains and the hosts entries of the host, and goes on
 //! doing so when the host moves to another network. It asks servers of the program's choosing
-//! as well or in their place, over UDP and TCP. Names of every kind are looked up, not
-//! addresses alone, and what was answered is kept for as long as it holds, and past that for
-//! when no server answers.
+//! as well or in their place: over UDP and TCP, and with the features `dot`, `doh`, `doq` and
+//! `doh3` over TLS, HTTP/2, QUIC and HTTP/3. Names of every kind are looked up, not addresses
+//! alone, and what was answered is kept for as long as it holds, and past that for when no
+//! server answers.
 //!
 //! The parts, from the bottom:
 //!

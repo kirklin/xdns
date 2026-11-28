@@ -16,6 +16,7 @@ use crate::random::{self, Numbers};
 use crate::sort;
 use crate::sync::{block_on, lock};
 use crate::time::Clock;
+use crate::transport::Security;
 use crate::wire::{Data, Mx, Name, Srv, Svcb, Type};
 
 /// How many times a service binding that says the service is found under another name is
@@ -38,11 +39,21 @@ pub struct Builder {
     system: bool,
     seed: Option<[u8; 32]>,
     clock: Option<Clock>,
+    security: Security,
 }
 
 impl Builder {
     fn new() -> Builder {
-        Builder { config: Config::default(), system: cfg!(feature = "hostnet"), seed: None, clock: None }
+        Builder { config: Config::default(), system: cfg!(feature = "hostnet"), seed: None, clock: None, security: Security::default() }
+    }
+
+    /// How the client's side of TLS is set up for the servers that are asked with encryption:
+    /// which certificates are trusted, above all. Unless set, the certificates the system
+    /// trusts are, checked the way the system checks them.
+    #[cfg(feature = "dot")]
+    pub fn tls(mut self, config: Arc<rustls::ClientConfig>) -> Builder {
+        self.security.tls = Some(config);
+        self
     }
 
     /// Whether the resolver goes by the settings of the host: its resolvers, each for the
@@ -102,7 +113,7 @@ impl Builder {
             numbers: Numbers::new(seed),
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), clock: self.clock.unwrap_or_else(Clock::real), runtime });
-        Ok((Resolver { shared: shared.clone() }, Driver::new(shared, follow)))
+        Ok((Resolver { shared: shared.clone() }, Driver::new(shared, follow, self.security)))
     }
 
     /// The configuration to start with, and what gives the ones that follow.

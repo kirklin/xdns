@@ -84,6 +84,52 @@ impl<T> Future for Receiver<T> {
     }
 }
 
+/// Lets a number of holders through at a time; whoever comes beyond that waits for one of them
+/// to be done.
+#[cfg(any(feature = "doh", feature = "doq"))]
+pub(crate) struct Limit {
+    state: Mutex<(usize, Vec<Waker>)>,
+}
+
+/// One of the places a [`Limit`] has. Dropping it gives the place to whoever waits.
+#[cfg(any(feature = "doh", feature = "doq"))]
+pub(crate) struct Place(Arc<Limit>);
+
+#[cfg(any(feature = "doh", feature = "doq"))]
+impl Limit {
+    /// A limit of `places` holders at a time.
+    pub fn new(places: usize) -> Arc<Limit> {
+        Arc::new(Limit { state: Mutex::new((places, Vec::new())) })
+    }
+
+    /// Waits for a place.
+    pub async fn take(self: &Arc<Self>) -> Place {
+        std::future::poll_fn(|cx| {
+            let mut state = lock(&self.state);
+            if state.0 == 0 {
+                state.1.push(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.0 -= 1;
+            Poll::Ready(Place(self.clone()))
+        })
+        .await
+    }
+}
+
+#[cfg(any(feature = "doh", feature = "doq"))]
+impl Drop for Place {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut state = lock(&self.0.state);
+            state.0 += 1;
+            std::mem::take(&mut state.1)
+        };
+        // Everyone who waits looks again: one of them gets the place, the others wait on.
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
 /// Wakes a thread that sleeps until a future can go on.
 struct Unpark(Thread);
 
@@ -136,6 +182,27 @@ mod tests {
         });
         assert_eq!(block_on(receiver), None);
         thread.join().unwrap();
+    }
+
+    #[cfg(any(feature = "doh", feature = "doq"))]
+    #[test]
+    fn a_limit_lets_so_many_through_at_a_time() {
+        let limit = Limit::new(2);
+        let (first, second) = (block_on(limit.take()), block_on(limit.take()));
+        let (waiting, done) = (limit.clone(), Arc::new(Mutex::new(false)));
+        let seen = done.clone();
+        let thread = thread::spawn(move || {
+            let _third = block_on(waiting.take());
+            *lock(&seen) = true;
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!*lock(&done));
+        drop(first);
+        thread.join().unwrap();
+        assert!(*lock(&done));
+        // The place of the third is free again, and the second is still held.
+        let _fourth = block_on(limit.take());
+        drop(second);
     }
 
     #[test]

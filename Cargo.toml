@@ -19,13 +19,30 @@ tokio = ["dep:tokio", "tokio/net", "tokio/rt", "tokio/time", "dep:socket2"]
 # The resolvers, the search domains and the hosts entries of the host, followed as they
 # change, and queries that leave through the interface a resolver belongs to.
 hostnet = ["dep:hostnet", "dep:resolv-conf"]
+# Servers that are asked over TLS, and a server that answers over it.
+dot = ["dep:rustls", "dep:rustls-platform-verifier"]
+# Servers that are asked over HTTP/2, and a server that answers over it. Of Tokio it takes the
+# traits of its streams alone, and runs on any runtime.
+doh = ["dot", "dep:h2", "dep:http", "dep:tokio", "dep:bytes"]
+# Servers that are asked over QUIC.
+doq = ["dot", "dep:quinn"]
+# Servers that are asked over HTTP/3.
+doh3 = ["doq", "dep:h3", "dep:h3-quinn", "dep:http", "dep:bytes"]
 
 [dependencies]
+bytes = { version = "1.12", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4"
+h2 = { version = "0.4.21", optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
 hostnet = { version = "0.1.0", optional = true }
+http = { version = "1.5", optional = true }
 idna = "1.1"
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring"], optional = true }
 rand_chacha = "0.10"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 siphasher = "1"
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
 tokio = { version = "1.54", default-features = false, optional = true }
@@ -35,7 +52,13 @@ xdns-wire = { path = "wire", version = "0.1.0" }
 resolv-conf = { version = "0.7.6", optional = true }
 
 [dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "forward"
+required-features = ["tokio", "doh"]
 
 [[test]]
 name = "loopback"
@@ -44,6 +67,14 @@ required-features = ["tokio"]
 [[test]]
 name = "public"
 required-features = ["tokio"]
+
+[[test]]
+name = "encrypted"
+required-features = ["tokio", "doh"]
+
+[[test]]
+name = "public_encrypted"
+required-features = ["tokio", "doh", "doh3"]
 
 [lints.rust]
 missing_docs = "warn"

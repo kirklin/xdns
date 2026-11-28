@@ -18,7 +18,7 @@ use crate::io::Runtime;
 use crate::random::Numbers;
 use crate::sync::{BoxFuture, lock};
 use crate::time::{Clock, Instant};
-use crate::transport::{Reply, Spawner, Transports};
+use crate::transport::{Reply, Security, Spawner, Transports};
 
 /// How many events wait for one watcher; beyond that the oldest go.
 const EVENTS_KEPT: usize = 1024;
@@ -169,9 +169,9 @@ impl std::fmt::Debug for Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(shared: Arc<Shared>, follow: Option<Box<dyn Follow>>) -> Driver {
+    pub(crate) fn new(shared: Arc<Shared>, follow: Option<Box<dyn Follow>>, security: Security) -> Driver {
         let spawner = Spawner::default();
-        let transports = Transports::new(shared.runtime.clone(), spawner.clone());
+        let transports = Transports::new(shared.runtime.clone(), spawner.clone(), security);
         Driver { shared, transports, spawner, tasks: FuturesUnordered::new(), flying: HashMap::new(), sleep: None, follow }
     }
 }
