@@ -29,6 +29,8 @@
 //!   library does any work by itself, and the library starts no task of its own.
 //! - [`Resolver`]: what a program asks. Every question is a future, and has a `try_` form
 //!   that only looks at what is known and a `blocking_` form that needs no runtime.
+//! - [`serve`]: a small server, for a program that answers questions itself or puts a
+//!   resolver in front of other clients.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +45,7 @@ pub mod io;
 mod names;
 pub mod random;
 mod resolver;
+pub mod serve;
 pub mod sort;
 mod sync;
 #[cfg(feature = "hostnet")]

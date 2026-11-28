@@ -35,7 +35,11 @@ xdns-wire = { path = "wire", version = "0.1.0" }
 resolv-conf = { version = "0.7.6", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "loopback"
+required-features = ["tokio"]
 
 [[test]]
 name = "public"
