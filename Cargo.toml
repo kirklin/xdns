@@ -11,9 +11,9 @@ license = "MIT"
 repository = "https://github.com/kirklin/xdns"
 keywords = ["dns", "resolver", "doh", "dot", "doq"]
 categories = ["network-programming", "asynchronous"]
-# What tests a checkout: the scripts that run the tests next to the servers and the clients of
-# others.
-exclude = ["scripts/"]
+# What tests a checkout: the workflows of GitHub, and the scripts that run the tests next to
+# the servers and the clients of others.
+exclude = [".github/", "scripts/"]
 
 [features]
 default = ["tokio", "hostnet"]

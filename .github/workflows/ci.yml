@@ -1,0 +1,105 @@
+# The tests, the lints and the documentation on every push to main and every pull request.
+#
+# The tests of the workspace run on Linux, macOS and Windows. They need no network beyond the
+# loopback: the resolver and the server of the library speak to each other there. The tests
+# against the resolvers of the Internet are for a developer's machine.
+#
+# On Linux, a container holds the servers and the clients of others: the resolver asks Knot DNS
+# and BIND over every transport they have, dig and kdig ask the server, and the resolver
+# follows the settings of a host that are written anew under it.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # The tests that speak over the loopback alone.
+  LOCAL: --lib --test engine --test loopback --test encrypted --test stack --test threaded
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+          - windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Every feature
+        run: cargo test --release --locked --workspace --all-features $LOCAL
+      - name: Documentation tests
+        run: cargo test --release --locked --workspace --all-features --doc
+      - name: Default features
+        run: cargo test --release --locked --lib --test engine --test loopback
+      - name: No features
+        run: cargo test --release --locked --no-default-features --lib --test engine
+
+  # The servers and the clients of others, in a container.
+  peers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System
+        run: uname -srm && docker --version && node --version
+      - name: Tests in the container
+        run: node scripts/linux.ts
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Each feature alone
+        run: |
+          for feature in "" tokio async-io hostnet tcpip dot doh doq doh3; do
+            cargo clippy --locked --no-default-features --features "$feature" --lib -- -D warnings
+          done
+      - name: Documentation
+        run: cargo doc --locked --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Fuzz targets
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
+
+  # The library on the oldest Rust that the manifest names. The fuzz targets are a workspace
+  # of their own, outside this promise.
+  oldest-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        run: |
+          oldest=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "xdns") | .rust_version')
+          rustup toolchain install "$oldest" --profile minimal --no-self-update && rustup default "$oldest"
+      - name: Tests
+        run: cargo test --release --locked --workspace --all-features $LOCAL
