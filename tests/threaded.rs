@@ -90,5 +90,10 @@ fn a_server_that_is_not_there_is_passed_by_without_a_runtime_too() {
     };
     let resolver = resolver(vec![Server::tcp(closed.ip()).port(closed.port()), Server::plain(closed.ip()).port(closed.port()), Server::plain(address.ip()).port(address.port())]);
     assert!(resolver.blocking_query("www.example", Type::A).unwrap().has_data());
-    assert_eq!(resolver.stats().failures, 2);
+    // Windows sends the SYN of a refused connection again before it gives up, for about two
+    // seconds: longer than the half second a server has here, so the connection runs out of
+    // time where elsewhere it is refused.
+    let stats = resolver.stats();
+    let (failed, timed_out) = if cfg!(windows) { (1, 1) } else { (2, 0) };
+    assert_eq!((stats.failures, stats.timeouts), (failed, timed_out), "{stats:?}");
 }
