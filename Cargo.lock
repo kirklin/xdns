@@ -572,9 +572,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hostnet"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18b449806d4126e976645a6c3c132b59f009a8c1d63455025111e694cea81aa"
+checksum = "85e5ccbdd63eb9a6b5667eac5d6767aa64e319dc2702f935d23029e6de1cccc4"
 dependencies = [
  "core-foundation",
  "ipnet",

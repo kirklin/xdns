@@ -688,11 +688,13 @@ impl Engine {
     fn plan(&self, key: &LookupKey) -> Vec<usize> {
         let (scopes, name) = (&self.config.scopes, &key.key.name);
         let usable = |scope: usize| scopes[scope].servers.iter().any(|server| !key.finding || !server.addresses.is_empty());
-        let depth = |scope: usize| scopes[scope].domains.iter().filter(|domain| name.ends_with(domain)).map(Name::label_count).max();
+        // The root is no domain a name lies under: it says that the scope is for every name.
+        let depth = |scope: usize| scopes[scope].domains.iter().filter(|domain| !domain.is_root() && name.ends_with(domain)).map(Name::label_count).max();
+        let every = |scope: usize| scopes[scope].domains.is_empty() || scopes[scope].domains.iter().any(Name::is_root);
         let all = || (0..scopes.len()).filter(|scope| usable(*scope));
         match all().filter_map(depth).max() {
             Some(deepest) => all().filter(|scope| depth(*scope) == Some(deepest)).collect(),
-            None => all().filter(|scope| scopes[*scope].domains.is_empty() && (!key.confined || scopes[*scope].local)).collect(),
+            None => all().filter(|scope| every(*scope) && (!key.confined || scopes[*scope].local)).collect(),
         }
     }
 

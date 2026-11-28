@@ -678,6 +678,35 @@ fn a_name_goes_to_the_scope_with_the_longest_domain_it_lies_under() {
 }
 
 #[test]
+fn a_scope_with_the_root_among_its_domains_takes_every_other_name_too() {
+    let options = Options { attempts: 1, ..Options::default() };
+    let scopes = vec![
+        Scope::new(vec![plain("192.0.2.53")]),
+        Scope::new(vec![plain("10.0.0.53")]).domains(&["corp.example", "."]),
+        Scope::new(vec![plain("10.1.0.53")]).domains(&["lab.corp.example"]),
+    ];
+    let mut engine = Engine::new(Config { scopes, options, ..Config::default() }, [7; 32]);
+    // Its own domain is its alone, and a longer one is another scope's.
+    for (text, server) in [("www.corp.example", "10.0.0.53:53"), ("x.lab.corp.example", "10.1.0.53:53")] {
+        ask(&mut engine, text, Type::A, at(0));
+        assert_eq!(sent(&mut engine).server().to_string(), server, "{text}");
+    }
+    // A name under nobody's domains goes to it and to the scope for every name, in their order.
+    let id = ask(&mut engine, "example.com", Type::A, at(0));
+    for server in ["192.0.2.53:53", "10.0.0.53:53"] {
+        let sent = sent(&mut engine);
+        assert_eq!(sent.server().to_string(), server);
+        reply(&mut engine, &sent, at(10), |response| response.rcode = Rcode::SERVFAIL);
+    }
+    assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Server(Rcode::SERVFAIL)))));
+    // The root alone is no domain a name of the network of the host lies under: such a name
+    // stays with the scopes of that network.
+    let id = ask(&mut engine, "printer", Type::A, at(20));
+    assert_eq!(answer(&mut engine, id).rcode, Rcode::NXDOMAIN);
+    assert!(engine.poll_exchange().is_none());
+}
+
+#[test]
 fn without_a_server_for_a_name_the_question_ends_at_once() {
     let mut engine = engine(vec![Scope::new(vec![plain("10.0.0.53")]).domains(&["corp.example"])]);
     let id = ask(&mut engine, "example.com", Type::A, at(0));

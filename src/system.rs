@@ -89,7 +89,9 @@ fn options(options: Options) -> Options {
 
 /// The resolvers of the host as scopes: those of the host as a whole first, then those of the
 /// interfaces the default routes leave through, then the others. Each is of the network of
-/// the host, and asked through its interface.
+/// the host, asked through its interface, and for the names under the domains the host has
+/// it for: the root among those, which hostnet writes as `.`, makes it a scope for every name
+/// as well.
 fn scopes(mut resolvers: Vec<Resolvers>, monitor: Option<&Monitor>) -> Vec<Scope> {
     let defaults: Vec<u32> = [Family::V4, Family::V6].into_iter().filter_map(|family| monitor?.default_route(family)).map(|route| route.link).collect();
     resolvers.sort_by_key(|resolvers| match resolvers.link {
@@ -99,6 +101,7 @@ fn scopes(mut resolvers: Vec<Resolvers>, monitor: Option<&Monitor>) -> Vec<Scope
     let scope = |resolvers: Resolvers| Scope {
         servers: resolvers.servers.iter().map(|server| Server::plain(*server)).collect(),
         search: resolvers.search.iter().filter_map(|domain| domain.parse().ok()).collect(),
+        domains: resolvers.domains.iter().filter_map(|domain| domain.parse().ok()).collect(),
         link: resolvers.link,
         local: true,
         ..Scope::default()
@@ -164,6 +167,7 @@ impl Follow for System {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::Name;
 
     fn set(link: Option<u32>, servers: &[&str], search: &[&str]) -> Resolvers {
         Resolvers::new(link, &servers.iter().map(|server| server.parse().unwrap()).collect::<Vec<_>>()).search(search)
@@ -177,6 +181,16 @@ mod tests {
         assert_eq!(scopes[0].servers, [Server::plain("192.0.2.1".parse().unwrap()), Server::plain("2001:db8::1".parse().unwrap())]);
         assert_eq!(scopes[0].search, ["corp.example".parse().unwrap()]);
         assert!(scopes.iter().all(|scope| scope.local && scope.domains.is_empty()));
+    }
+
+    #[test]
+    fn the_resolvers_of_some_domains_are_asked_for_those_alone() {
+        let vpn = set(Some(7), &["10.0.0.53"], &["corp.example"]).domains(&["corp.example", "lab.example"]);
+        let both = set(Some(8), &["10.1.0.53"], &[]).domains(&["home.example", "."]);
+        let scopes = scopes(vec![set(None, &["192.0.2.1"], &[]), vpn, both], None);
+        let domains = |index: usize| scopes[index].domains.iter().map(Name::to_string).collect::<Vec<_>>();
+        assert_eq!((domains(0), domains(1), domains(2)), (Vec::<String>::new(), vec!["corp.example.".to_owned(), "lab.example.".to_owned()], vec!["home.example.".to_owned(), ".".to_owned()]));
+        assert_eq!(scopes[2].domains[1], Name::root());
     }
 
     #[test]

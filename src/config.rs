@@ -152,7 +152,8 @@ pub struct Scope {
     /// are tried.
     pub search: Vec<Name>,
     /// The servers are asked for the names under these domains alone; with none, for every
-    /// name that no other scope has a domain for.
+    /// name that no other scope has a domain for. The root among them has the servers asked
+    /// for those names as well as for the names under the other domains.
     pub domains: Vec<Name>,
     /// The interface the queries leave through; none leaves that to the routes of the host.
     pub link: Option<u32>,
@@ -181,7 +182,8 @@ impl Scope {
         self
     }
 
-    /// The scope for the names under these domains alone. A text that is no name is left out.
+    /// The scope for the names under these domains alone, and with `.` among them for every
+    /// name that no other scope has a domain for as well. A text that is no name is left out.
     pub fn domains(mut self, domains: &[&str]) -> Scope {
         self.domains = domains.iter().filter_map(|domain| domain.parse().ok()).collect();
         self
