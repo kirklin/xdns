@@ -2,9 +2,8 @@
 //! program, such as the inside of a tunnel.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tcpip::{ListenOptions, Local, Stack, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket};
 
 use super::{BoxFuture, Datagram, Listener, Runtime, Socket, Stream};
+use crate::sync::lock;
 
 /// Sockets of a tcpip stack, and the timers of another runtime, since a stack has none.
 ///
@@ -48,7 +48,7 @@ impl Runtime for Tcpip {
     fn udp(&self, peer: SocketAddr, _link: Option<u32>) -> io::Result<Box<dyn Datagram>> {
         let socket = self.stack.udp_bind(Local::Port(0), UdpOptions::default())?;
         socket.connect(peer);
-        Ok(Box::new(Connected { socket, peer, yielded: AtomicBool::new(false) }))
+        Ok(Box::new(Connected { socket, peer, timers: self.timers.clone(), waiting: Mutex::new(None) }))
     }
 
     fn tcp(&self, peer: SocketAddr, _link: Option<u32>) -> BoxFuture<io::Result<Box<dyn Stream>>> {
@@ -57,7 +57,7 @@ impl Runtime for Tcpip {
     }
 
     fn bind_udp(&self, address: SocketAddr) -> io::Result<Box<dyn Socket>> {
-        Ok(Box::new(Bound(self.stack.udp_bind(local(address), UdpOptions::default())?)))
+        Ok(Box::new(Bound { socket: self.stack.udp_bind(local(address), UdpOptions::default())?, family: address.ip() }))
     }
 
     fn listen(&self, address: SocketAddr) -> io::Result<Box<dyn Listener>> {
@@ -77,19 +77,27 @@ impl Runtime for Tcpip {
     }
 }
 
-/// The address a socket of the stack is known by: the port, on whatever address the stack
-/// sends from.
-fn address_of(socket: &UdpSocket) -> io::Result<SocketAddr> {
-    let port = socket.local_port().ok_or(io::ErrorKind::AddrNotAvailable)?;
-    Ok(SocketAddr::from(([0, 0, 0, 0], port)))
+/// The address a socket of the stack is known by: the address it is bound to, or the port on
+/// the unspecified address of the family of `family`, where the stack sends from whatever
+/// address of that family it has.
+fn address_of(socket: &UdpSocket, family: IpAddr) -> io::Result<SocketAddr> {
+    match socket.local() {
+        Local::Addr(address) => Ok(address),
+        Local::Port(port) => Ok(SocketAddr::new(if family.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, port)),
+        Local::Any => Err(io::ErrorKind::AddrNotAvailable.into()),
+    }
 }
+
+/// How long a sender waits before it looks again whether a socket of the stack has room.
+const ROOM_CHECK: Duration = Duration::from_millis(1);
 
 /// A UDP socket of the stack that talks to one peer.
 struct Connected {
     socket: UdpSocket,
     peer: SocketAddr,
-    /// The task that waits for room to send was sent to the back of the line once.
-    yielded: AtomicBool,
+    timers: Arc<dyn Runtime>,
+    /// The timer of a sender that waits for room.
+    waiting: Mutex<Option<BoxFuture<()>>>,
 }
 
 impl Datagram for Connected {
@@ -107,15 +115,17 @@ impl Datagram for Connected {
         })
     }
 
-    /// The stack does not tell when a socket has room again. Whoever waits is sent to the
-    /// back of the line once, so that what drives the stack gets its turn, and then tries.
+    /// The stack tells whoever sends when a socket has room again, and nobody who only waits
+    /// for room: such a one looks again a millisecond later, by which time what drives the
+    /// stack has had its turn.
     fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.yielded.swap(false, Ordering::Relaxed) {
-            return Poll::Ready(Ok(()));
+        let mut waiting = lock(&self.waiting);
+        let timer = waiting.get_or_insert_with(|| self.timers.sleep(ROOM_CHECK));
+        if timer.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
         }
-        self.yielded.store(true, Ordering::Relaxed);
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        *waiting = None;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, datagram: &[u8]) -> Poll<io::Result<usize>> {
@@ -124,16 +134,20 @@ impl Datagram for Connected {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        address_of(&self.socket)
+        address_of(&self.socket, self.peer.ip())
     }
 }
 
-/// A UDP socket of the stack that talks to anyone.
-struct Bound(UdpSocket);
+/// A UDP socket of the stack that talks to anyone, and an address of the family it was bound
+/// for.
+struct Bound {
+    socket: UdpSocket,
+    family: IpAddr,
+}
 
 impl Socket for Bound {
     fn poll_recv_from(&self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<(usize, SocketAddr)>> {
-        self.0.poll_recv(cx).map(|received| {
+        self.socket.poll_recv(cx).map(|received| {
             let received = received?;
             let len = received.payload.len().min(buffer.len());
             buffer[..len].copy_from_slice(&received.payload[..len]);
@@ -142,12 +156,12 @@ impl Socket for Bound {
     }
 
     fn poll_send_to(&self, cx: &mut Context<'_>, datagram: &[u8], peer: SocketAddr) -> Poll<io::Result<usize>> {
-        let sent = self.0.poll_send(cx, &[tcpip::Datagram::to(peer, Bytes::copy_from_slice(datagram))]);
+        let sent = self.socket.poll_send(cx, &[tcpip::Datagram::to(peer, Bytes::copy_from_slice(datagram))]);
         sent.map(|sent| Ok(sent.map(|_| datagram.len())?))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        address_of(&self.0)
+        address_of(&self.socket, self.family)
     }
 }
 

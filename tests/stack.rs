@@ -71,6 +71,20 @@ fn pair() -> (Stack, Stack) {
 }
 
 #[tokio::test]
+async fn a_socket_of_a_stack_is_of_the_family_of_where_it_sends() {
+    let (stack, _) = host(3);
+    let runtime = Tcpip::new(stack, Tokio);
+    // QUIC sends to a server of IPv6 from a socket that says it is of IPv6.
+    for (peer, family) in [("10.9.0.2:853", "0.0.0.0"), ("[2001:db8::53]:853", "::")] {
+        let address = runtime.udp(peer.parse().unwrap(), None).unwrap().local_addr().unwrap();
+        assert_eq!((address.ip().to_string().as_str(), address.port() != 0), (family, true), "{peer}");
+    }
+    for (local, family) in [("0.0.0.0:5300", "0.0.0.0:5300"), ("[::]:5301", "[::]:5301"), ("10.9.0.3:5302", "10.9.0.3:5302")] {
+        assert_eq!(runtime.bind_udp(local.parse().unwrap()).unwrap().local_addr().unwrap().to_string(), family, "{local}");
+    }
+}
+
+#[tokio::test]
 async fn the_resolver_and_the_server_speak_over_stacks_of_their_own() {
     let (client, server) = pair();
     // A server that answers `big.example` with more addresses than a datagram holds.

@@ -53,7 +53,9 @@ impl Runtime for Tokio {
 ///
 /// What a router or the peer itself says about a datagram that could not be delivered comes
 /// to the socket as an error. Linux reports that in a way of its own, which a wait for a
-/// datagram alone sleeps through: so the wait is for either.
+/// datagram alone sleeps through: so the wait is for either. Tokio keeps the news of an error
+/// until it is told that there is none: an error that a send has taken already leaves that
+/// news behind, and it is cleared before the wait goes on.
 struct Connected {
     socket: Arc<UdpSocket>,
     ready: Mutex<Option<BoxFuture<io::Result<Ready>>>>,
@@ -77,10 +79,13 @@ impl Datagram for Connected {
             });
             let Poll::Ready(woken) = waiting.as_mut().poll(cx) else { return Poll::Pending };
             *ready = None;
-            if woken?.is_error()
-                && let Some(error) = self.socket.take_error()?
-            {
-                return Poll::Ready(Err(error));
+            if woken?.is_error() {
+                if let Some(error) = self.socket.take_error()? {
+                    return Poll::Ready(Err(error));
+                }
+                // What woke the wait is gone: Tokio is told so, or the wait would end at once
+                // again and again.
+                let _ = self.socket.try_io(Interest::ERROR, || Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock)));
             }
         }
     }
@@ -139,5 +144,38 @@ impl Listener for TcpListener {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         TcpListener::local_addr(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    #[test]
+    fn an_error_that_a_send_took_leaves_the_wait_for_a_datagram_waiting() {
+        let (done, polled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                // A port nobody listens on.
+                let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+                let socket = Tokio.udp(closed, None).unwrap();
+                std::future::poll_fn(|cx| socket.poll_send(cx, b"anyone there")).await.unwrap();
+                // The host says that nobody took the datagram, and Tokio hears of it.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The next send takes that error from the socket.
+                let _ = std::future::poll_fn(|cx| socket.poll_send(cx, b"anyone there")).await;
+                let mut buffer = [0u8; 64];
+                let result = socket.poll_recv(&mut Context::from_waker(Waker::noop()), &mut buffer);
+                done.send(result.map(|received| received.map_err(|error| error.kind()))).unwrap();
+            });
+        });
+        let polled = polled.recv_timeout(Duration::from_secs(5)).expect("a wait that comes back");
+        // Elsewhere the error may stay with the socket until it is read.
+        if cfg!(target_os = "linux") {
+            assert_eq!(polled, Poll::Pending);
+        }
     }
 }
