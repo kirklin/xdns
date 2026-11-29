@@ -1279,6 +1279,36 @@ fn aliases_that_lead_round_within_one_answer_end_the_question() {
 }
 
 #[test]
+fn aliases_that_lead_back_across_answers_end_the_question() {
+    // The first answer leads on, and the second back through a name the first passed: with
+    // the start of its zone, with records at its end, and through a name in its middle.
+    type Ring = (&'static [(&'static str, &'static str)], &'static [(&'static str, &'static str)], bool);
+    let rings: [Ring; 3] = [
+        (&[("a.example", "b.example")], &[("b.example", "a.example")], false),
+        (&[("a.example", "b.example")], &[("b.example", "a.example"), ("a.example", "c.example")], true),
+        (&[("a.example", "b.example"), ("b.example", "c.example")], &[("c.example", "b.example"), ("b.example", "d.example")], true),
+    ];
+    for (first, second, records) in rings {
+        let mut engine = with_servers(&["192.0.2.53"]);
+        let id = ask(&mut engine, "a.example", Type::A, at(0));
+        let asked = sent(&mut engine);
+        reply_with(&mut engine, &asked, at(10), first.iter().map(|(owner, target)| cname(owner, 300, target)).collect());
+        let again = sent(&mut engine);
+        let end = second.last().unwrap().1;
+        reply(&mut engine, &again, at(20), |response| {
+            response.answers = second.iter().map(|(owner, target)| cname(owner, 300, target)).collect();
+            if records {
+                response.answers.push(a(end, 300, "192.0.2.1"));
+            } else {
+                response.authorities = vec![soa("example", 300)];
+            }
+        });
+        assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Aliases))), "{second:?}");
+        assert!(engine.poll_exchange().is_none(), "{second:?}");
+    }
+}
+
+#[test]
 fn records_of_another_class_are_no_part_of_the_answer() {
     let mut engine = with_servers(&["192.0.2.53"]);
     let id = ask(&mut engine, "www.example.com", Type::A, at(0));

@@ -1373,7 +1373,10 @@ enum Step {
 /// did, and the errors of each.
 fn follow(candidate: &Name, kind: Type, target: &Name, way: &Way, answer: Answer) -> Step {
     let (names, round) = answer.way();
-    if round {
+    // The aliases of this answer lead round, or back to a name the way had passed already:
+    // the name that was tried, or one that an alias on the way is of.
+    let passed = |name: &&Name| **name == *candidate || way.aliases.iter().any(|record| record.name == **name);
+    if round || names[1..].iter().any(passed) {
         return Step::Round;
     }
     let end = names[names.len() - 1].clone();
@@ -1385,10 +1388,6 @@ fn follow(candidate: &Name, kind: Type, target: &Name, way: &Way, answer: Answer
     let mut way = way.clone();
     way.pass(&answer);
     if answer.rcode == Rcode::NOERROR && !answer.has_data() && end != *target && !proven {
-        let passed = end == *candidate || way.aliases.iter().any(|record| record.name == end);
-        if passed {
-            return Step::Round;
-        }
         way.aliases.extend(records);
         way.hops += 1;
         return Step::On(end, way);
