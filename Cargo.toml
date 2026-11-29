@@ -3,7 +3,7 @@ members = ["wire"]
 
 [package]
 name = "xdns"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A DNS resolver that follows the resolvers of the host as they change: every record type, a cache that serves stale answers, UDP, TCP, TLS, HTTPS and QUIC to the resolvers, and a small server, on any runtime or none"
@@ -61,7 +61,7 @@ siphasher = "1"
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
 tcpip = { version = "0.2.0", default-features = false, optional = true }
 tokio = { version = "1.54", default-features = false, optional = true }
-xdns-wire = { path = "wire", version = "0.1.0" }
+xdns-wire = { path = "wire", version = "0.1.1" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.180"

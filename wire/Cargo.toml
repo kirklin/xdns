@@ -1,6 +1,6 @@
 [package]
 name = "xdns-wire"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "DNS messages as bytes and as values, without any network: names, records, EDNS options and service bindings, read strictly and written with compression"
