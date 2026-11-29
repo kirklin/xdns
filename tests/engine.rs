@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use xdns::engine::{Engine, Event, Exchange, Outcome, QueryId, Request, Target, Transport, accepts};
-use xdns::wire::{Data, Edns, EdnsOption, Message, Name, Question, Rcode, Record, Soa, Type, ede};
+use xdns::wire::{Class, Data, Edns, EdnsOption, Message, Name, Question, Rcode, Record, Soa, Type, ede};
 use xdns::{Answer, Config, Error, Hosts, Instant, Options, Scope, Server, Source};
 
 fn name(text: &str) -> Name {
@@ -1175,4 +1175,275 @@ fn what_happens_inside_can_be_watched() {
             Event::Failed { name: name("example.invalid"), error: Error::Invalid, took: Duration::ZERO },
         ]
     );
+}
+
+#[test]
+fn servers_asked_at_once_pass_by_those_whose_addresses_are_found_to_be_none_at_once() {
+    // The names of two of the servers do not exist, which is known without asking.
+    let scope = Scope::new(vec![Server::https("a.invalid"), Server::tls("b.invalid"), plain("192.0.2.1")]).race();
+    let mut engine = engine(vec![scope]);
+    let id = ask(&mut engine, "example.com", Type::A, at(0));
+    for round in 0..2 {
+        let sent = all_sent(&mut engine);
+        assert_eq!(sent.iter().map(Sent::to).collect::<Vec<_>>(), [("192.0.2.1:53".to_owned(), "example.com.".to_owned(), Type::A)], "round {round}");
+        reply(&mut engine, &sent[0], at(10), |response| response.rcode = Rcode::SERVFAIL);
+    }
+    assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Server(Rcode::SERVFAIL)))));
+    assert!(engine.poll_exchange().is_none());
+}
+
+#[test]
+fn servers_asked_at_once_wait_for_the_addresses_of_those_known_by_name() {
+    let options = Options { attempts: 1, ..Options::default() };
+    let scopes = vec![Scope::new(vec![Server::https("dns.example"), plain("192.0.2.1")]).race()];
+    let mut engine = Engine::new(Config { scopes, options, ..Config::default() }, [7; 32]);
+    let id = ask(&mut engine, "example.com", Type::A, at(0));
+    // The question goes to the server that has an address, and so do the questions for the
+    // addresses of the other.
+    let sent = all_sent(&mut engine);
+    let to = |server: &str, name: &str, kind: Type| (server.to_owned(), name.to_owned(), kind);
+    assert_eq!(sent.iter().map(Sent::to).collect::<Vec<_>>(), [to("192.0.2.1:53", "example.com.", Type::A), to("192.0.2.1:53", "dns.example.", Type::A), to("192.0.2.1:53", "dns.example.", Type::AAAA)]);
+    // The one that was asked fails: the question waits for the other, and is not sent again.
+    reply(&mut engine, &sent[0], at(10), |response| response.rcode = Rcode::SERVFAIL);
+    assert!(engine.poll_exchange().is_none() && engine.poll_outcome().is_none());
+    reply_with(&mut engine, &sent[1], at(20), vec![a("dns.example", 300, "192.0.2.80")]);
+    reply(&mut engine, &sent[2], at(30), |response| response.authorities = vec![soa("example", 300)]);
+    let asked = sent_one(&mut engine);
+    assert_eq!((asked.to(), asked.transport()), (to("192.0.2.80:443", "example.com.", Type::A), Transport::Https));
+    reply_with(&mut engine, &asked, at(40), vec![a("example.com", 300, "192.0.2.9")]);
+    assert_eq!(addresses(&answer(&mut engine, id)), ["192.0.2.9"]);
+}
+
+/// The one message the engine wants sent.
+fn sent_one(engine: &mut Engine) -> Sent {
+    let mut sent = all_sent(engine);
+    assert_eq!(sent.len(), 1, "{:?}", sent.iter().map(Sent::to).collect::<Vec<_>>());
+    sent.remove(0)
+}
+
+fn rrsig(owner: &str) -> Record {
+    Record::new(name(owner), 300, Data::Unknown { kind: Type::RRSIG, data: vec![0, 5, 13, 3, 0, 0, 1, 44] })
+}
+
+#[test]
+fn the_signature_of_an_alias_in_front_of_it_does_not_end_the_way() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = engine.start(Request::new(name("www.example.com"), Type::A).dnssec_ok(true), at(0));
+    let sent = sent(&mut engine);
+    reply_with(&mut engine, &sent, at(10), vec![rrsig("www.example.com"), cname("www.example.com", 300, "cdn.example.net"), rrsig("cdn.example.net"), a("cdn.example.net", 300, "192.0.2.1")]);
+    let answer = answer(&mut engine, id);
+    assert_eq!((answer.name().to_string().as_str(), addresses(&answer), answer.answers.len()), ("cdn.example.net.", vec!["192.0.2.1".to_owned()], 4));
+    assert!(engine.poll_exchange().is_none());
+}
+
+#[test]
+fn an_answer_along_aliases_says_what_every_answer_on_the_way_says() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = ask(&mut engine, "www.example.com", Type::A, at(0));
+    // The alias is not checked, and its server says something of it; the records at its
+    // target are checked.
+    let first = sent(&mut engine);
+    reply(&mut engine, &first, at(10), |response| {
+        response.answers = vec![cname("www.example.com", 300, "signed.example.net")];
+        response.edns = Some(Edns { options: vec![EdnsOption::ExtendedError { code: ede::NOT_AUTHORITATIVE, text: "the alias".to_owned() }], ..Edns::default() });
+    });
+    let second = sent(&mut engine);
+    reply(&mut engine, &second, at(20), |response| {
+        response.answers = vec![a("signed.example.net", 300, "192.0.2.1")];
+        response.authentic_data = true;
+    });
+    let answer = answer(&mut engine, id);
+    assert_eq!((answer.authentic, addresses(&answer), &answer.errors[..]), (false, vec!["192.0.2.1".to_owned()], &[(ede::NOT_AUTHORITATIVE, "the alias".to_owned())][..]));
+
+    // Where every answer on the way is checked, so is the answer.
+    let id = ask(&mut engine, "all.example.com", Type::A, at(30));
+    let first = sent(&mut engine);
+    reply(&mut engine, &first, at(40), |response| {
+        response.answers = vec![cname("all.example.com", 300, "signed.example.net")];
+        response.authentic_data = true;
+    });
+    assert!(answer_for(&mut engine, id).authentic);
+}
+
+#[test]
+fn aliases_that_lead_round_within_one_answer_end_the_question() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let rings: [&[(&str, &str)]; 3] = [&[("a.example", "a.example")], &[("a.example", "b.example"), ("b.example", "a.example")], &[("a.example", "b.example"), ("b.example", "c.example"), ("c.example", "b.example")]];
+    for ring in rings {
+        let id = ask(&mut engine, "a.example", Type::A, at(0));
+        let sent = sent(&mut engine);
+        reply_with(&mut engine, &sent, at(10), ring.iter().map(|(owner, target)| cname(owner, 0, target)).collect());
+        assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Aliases))), "{ring:?}");
+        assert!(engine.poll_exchange().is_none(), "{ring:?}");
+    }
+}
+
+#[test]
+fn records_of_another_class_are_no_part_of_the_answer() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = ask(&mut engine, "www.example.com", Type::A, at(0));
+    let sent = sent(&mut engine);
+    let mut chaos = cname("www.example.com", 300, "elsewhere.example");
+    chaos.class = Class::CH;
+    reply_with(&mut engine, &sent, at(10), vec![chaos, a("www.example.com", 300, "192.0.2.1")]);
+    let answer = answer(&mut engine, id);
+    assert_eq!((answer.name().to_string().as_str(), answer.answers.len(), addresses(&answer)), ("www.example.com.", 1, vec!["192.0.2.1".to_owned()]));
+}
+
+#[test]
+fn a_name_of_one_label_that_an_alias_leads_to_is_a_name_of_the_internet() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = ask(&mut engine, "short.example.com", Type::A, at(0));
+    let first = sent(&mut engine);
+    reply_with(&mut engine, &first, at(10), vec![cname("short.example.com", 300, "ai")]);
+    let second = sent(&mut engine);
+    assert_eq!(second.to(), ("192.0.2.53:53".to_owned(), "ai.".to_owned(), Type::A));
+    reply_with(&mut engine, &second, at(20), vec![a("ai", 300, "192.0.2.1")]);
+    assert_eq!(addresses(&answer(&mut engine, id)), ["192.0.2.1"]);
+}
+
+#[test]
+fn a_name_of_one_label_is_kept_apart_for_the_internet_and_for_the_network_of_the_host() {
+    let scopes = vec![Scope::new(vec![plain("192.0.2.53")]), Scope::new(vec![plain("10.0.0.53")]).local(true)];
+    let mut engine = engine(scopes);
+    let public = engine.start(Request::new(name("ai"), Type::A).rooted(), at(0));
+    let first = sent(&mut engine);
+    assert_eq!(first.server().to_string(), "192.0.2.53:53");
+    reply_with(&mut engine, &first, at(10), vec![a("ai", 100, "192.0.2.1")]);
+    assert_eq!(addresses(&answer(&mut engine, public)), ["192.0.2.1"]);
+    // The host of that name on the network is another, which its servers are asked for.
+    let nearby = ask(&mut engine, "ai", Type::A, at(20));
+    let second = sent(&mut engine);
+    assert_eq!(second.server().to_string(), "10.0.0.53:53");
+    reply_with(&mut engine, &second, at(30), vec![a("ai", 100, "10.0.0.7")]);
+    assert_eq!(addresses(&answer(&mut engine, nearby)), ["10.0.0.7"]);
+    // What is about to run out is renewed where it came from.
+    let again = engine.start(Request::new(name("ai"), Type::A).rooted(), at(91_000));
+    assert_eq!(addresses(&answer(&mut engine, again)), ["192.0.2.1"]);
+    assert_eq!(sent(&mut engine).server().to_string(), "192.0.2.53:53");
+}
+
+#[test]
+fn an_answer_that_may_not_be_kept_takes_the_place_of_the_one_that_was() {
+    let options = Options { attempts: 1, ..Options::default() };
+    let mut engine = Engine::new(Config { scopes: vec![Scope::new(vec![plain("192.0.2.53")])], options, ..Config::default() }, [7; 32]);
+    ask(&mut engine, "example.com", Type::A, at(0));
+    let first = sent(&mut engine);
+    reply_with(&mut engine, &first, at(0), vec![a("example.com", 60, "192.0.2.1")]);
+    outcomes(&mut engine);
+    // Past its time the answer is asked for anew, and the server says the new one holds for
+    // no time at all.
+    let id = ask(&mut engine, "example.com", Type::A, at(61_000));
+    let renewal = sent(&mut engine);
+    reply_with(&mut engine, &renewal, at(61_010), vec![a("example.com", 0, "192.0.2.2")]);
+    assert_eq!(addresses(&answer(&mut engine, id)), ["192.0.2.2"]);
+    // When the server stays silent next, the old answer is not given in its place.
+    let id = ask(&mut engine, "example.com", Type::A, at(62_000));
+    sent(&mut engine);
+    engine.advance(at(67_000));
+    assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Timeout))));
+}
+
+#[test]
+fn an_answer_that_runs_out_while_it_is_renewed_is_given_in_time() {
+    let options = Options { timeout: Duration::from_secs(10), ..Options::default() };
+    let mut engine = Engine::new(Config { scopes: vec![Scope::new(vec![plain("192.0.2.53")])], options, ..Config::default() }, [7; 32]);
+    ask(&mut engine, "example.com", Type::A, at(0));
+    let first = sent(&mut engine);
+    reply_with(&mut engine, &first, at(0), vec![a("example.com", 100, "192.0.2.1")]);
+    outcomes(&mut engine);
+    // With a tenth of its time left it is renewed, and the server takes its time.
+    let id = ask(&mut engine, "example.com", Type::A, at(90_000));
+    answer(&mut engine, id);
+    sent(&mut engine);
+    // It has run out by the time it is asked for again: the program waits no longer than
+    // for any answer that has run out.
+    let id = ask(&mut engine, "example.com", Type::A, at(100_500));
+    assert!(engine.poll_outcome().is_none());
+    assert_eq!(engine.next_wake(), Some(at(100_000)));
+    engine.advance(at(100_000));
+    sent(&mut engine);
+    assert_eq!(engine.next_wake(), Some(at(102_300)));
+    engine.advance(at(102_300));
+    let stale = answer(&mut engine, id);
+    assert_eq!((stale.source, addresses(&stale)), (Source::Stale, vec!["192.0.2.1".to_owned()]));
+}
+
+#[test]
+fn an_answer_cut_short_on_a_connection_is_no_answer() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = ask(&mut engine, "example.com", Type::TXT, at(0));
+    let datagram = sent(&mut engine);
+    reply(&mut engine, &datagram, at(10), |response| response.truncated = true);
+    let connection = sent(&mut engine);
+    assert_eq!(connection.transport(), Transport::Tcp);
+    reply(&mut engine, &connection, at(20), |response| {
+        response.truncated = true;
+        response.answers = vec![Record::new(name("example.com"), 60, Data::Txt(xdns::wire::Txt::new(b"part")))];
+    });
+    // The server has failed, and is asked once more as the attempts say.
+    assert!(engine.poll_outcome().is_none());
+    let again = sent(&mut engine);
+    assert_eq!((again.transport(), engine.stats().failures), (Transport::Udp, 1));
+    reply(&mut engine, &again, at(30), |response| response.rcode = Rcode::SERVFAIL);
+    assert_eq!(finished(&mut engine, id), (Vec::new(), Some(Err(Error::Server(Rcode::SERVFAIL)))));
+    assert_eq!(engine.stats().cache_entries, 0);
+}
+
+#[test]
+fn a_response_with_another_cookie_of_the_client_is_no_response() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = ask(&mut engine, "example.com", Type::A, at(0));
+    let sent = sent(&mut engine);
+    let Some(EdnsOption::Cookie { client, .. }) = sent.query.edns.as_ref().unwrap().options.first().cloned() else { panic!("no cookie") };
+    let with_cookie = |client: [u8; 8]| {
+        let mut response = Message::response_to(&sent.query);
+        response.answers = vec![a("example.com", 300, "192.0.2.66")];
+        response.edns = Some(Edns { options: vec![EdnsOption::Cookie { client, server: b"forged-!".to_vec() }], ..Edns::default() });
+        response.encode().unwrap()
+    };
+    let mut other = client;
+    other[0] ^= 1;
+    // Someone who did not see the query answers it: what waits for datagrams passes over it.
+    assert!(!accepts(&sent.exchange.message, &with_cookie(other)));
+    assert!(accepts(&sent.exchange.message, &with_cookie(client)));
+    engine.answered(sent.exchange.id, &with_cookie(other), at(10));
+    assert!(engine.poll_outcome().is_none());
+    let next = all_sent(&mut engine);
+    assert_eq!((next.len(), engine.stats().failures), (1, 1));
+    // A server that keeps no cookies answers without one.
+    reply_with(&mut engine, &next[0], at(20), vec![a("example.com", 300, "192.0.2.1")]);
+    assert_eq!(addresses(&answer(&mut engine, id)), ["192.0.2.1"]);
+}
+
+#[test]
+fn the_names_that_standards_set_apart_are_so_in_every_class() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    for (text, kind, rcode) in [("example.invalid", Type::TXT, Rcode::NXDOMAIN), ("hidden.onion", Type::A, Rcode::NXDOMAIN), ("printer.local", Type::A, Rcode::NXDOMAIN), ("localhost", Type::A, Rcode::NOERROR)] {
+        let id = engine.start(Request::new(name(text), kind).class(Class::CH), at(0));
+        let answer = answer(&mut engine, id);
+        assert_eq!((answer.rcode, answer.source, answer.has_data()), (rcode, Source::Special, false), "{text}");
+    }
+    assert!(engine.poll_exchange().is_none());
+    // A name that is no such name is asked for in any class.
+    engine.start(Request::new(name("version.bind"), Type::TXT).class(Class::CH), at(0));
+    assert_eq!(sent(&mut engine).query.questions[0].class, Class::CH);
+}
+
+#[test]
+fn looking_at_what_is_known_counts_nothing() {
+    let mut engine = with_servers(&["192.0.2.53"]);
+    let id = engine.start(Request::new(name("example.com"), Type::A), at(0));
+    let first = sent(&mut engine);
+    reply_with(&mut engine, &first, at(10), vec![a("example.com", 300, "192.0.2.1")]);
+    answer(&mut engine, id);
+    // The first type is known, the second is not: nothing comes of looking, and nothing is
+    // counted.
+    let both = Request::new(name("example.com"), Type::A).kinds(&[Type::A, Type::AAAA]);
+    assert_eq!(engine.peek(&both, at(20)), None);
+    assert!(engine.peek(&Request::new(name("example.com"), Type::A), at(20)).is_some());
+    assert_eq!((engine.stats().queries, engine.stats().cached), (1, 0));
+    let id = engine.start(Request::new(name("example.com"), Type::A), at(30));
+    assert_eq!(answer(&mut engine, id).source, Source::Cache);
+    assert_eq!((engine.stats().queries, engine.stats().cached), (2, 1));
 }

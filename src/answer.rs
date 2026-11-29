@@ -1,5 +1,6 @@
 //! What a question is answered with.
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 use crate::wire::{Data, Name, Question, Rcode, Record, Type, ede};
@@ -60,20 +61,39 @@ impl Answer {
     }
 
     /// The name the records belong to: the one that was asked for, or the one its aliases
-    /// lead to.
+    /// lead to. Where the aliases lead round, the last name before they lead back, which has
+    /// no records.
     pub fn name(&self) -> &Name {
-        let mut name = &self.question.name;
+        self.way().0.last().expect("a way that starts at the name that was asked for")
+    }
+
+    /// The names from the one that was asked for along its aliases to the one the records
+    /// belong to, each once, and whether an alias of the last of them leads back to one of
+    /// them. Of the aliases of a name, the first in the answer counts.
+    pub(crate) fn way(&self) -> (Vec<&Name>, bool) {
+        let mut way = vec![&self.question.name];
         if matches!(self.question.kind, Type::CNAME | Type::ANY) {
-            return name;
+            return (way, false);
         }
-        // Every alias is followed once: an alias that leads back ends the walk.
-        for _ in 0..self.answers.len() {
-            match self.answers.iter().find(|record| record.name == *name && record.class == self.question.class) {
-                Some(Record { data: Data::Cname(target), .. }) => name = target,
-                _ => break,
+        let mut aliases: HashMap<&Name, &Name> = HashMap::new();
+        for record in &self.answers {
+            if let Data::Cname(target) = &record.data
+                && record.class == self.question.class
+            {
+                aliases.entry(&record.name).or_insert(target);
             }
         }
-        name
+        if aliases.is_empty() {
+            return (way, false);
+        }
+        let mut passed: HashSet<&Name> = HashSet::from([&self.question.name]);
+        while let Some(next) = aliases.get(way[way.len() - 1]).copied() {
+            if !passed.insert(next) {
+                return (way, true);
+            }
+            way.push(next);
+        }
+        (way, false)
     }
 
     /// The records of the type that was asked for, at the name the aliases lead to.

@@ -25,7 +25,7 @@
 //! assert_eq!(engine.poll_outcome(), Some(Outcome::End(id, Ok(()))));
 //! ```
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -259,15 +259,56 @@ pub fn accepts(query: &[u8], response: &[u8]) -> bool {
     matches!((Message::parse(query), Message::parse(response)), (Ok(query), Ok(response)) if responds(&query, &response))
 }
 
+/// Whether a response goes with a query: as [`accepts`] says, and with the cookie of the
+/// client that the query showed, where the response shows one (RFC 7873, section 5.3).
 fn responds(query: &Message, response: &Message) -> bool {
-    response.response && response.id == query.id && response.opcode == query.opcode && (response.questions == query.questions || (response.questions.is_empty() && response.rcode != Rcode::NOERROR))
+    let matches = response.response && response.id == query.id && response.opcode == query.opcode && (response.questions == query.questions || (response.questions.is_empty() && response.rcode != Rcode::NOERROR));
+    let cookie = |message: &Message| match message.edns.as_ref()?.option(crate::wire::option::COOKIE) {
+        Some(EdnsOption::Cookie { client, .. }) => Some(*client),
+        _ => None,
+    };
+    matches && (cookie(response).is_none() || cookie(response) == cookie(query))
+}
+
+/// What the answers on the way from the name that was tried to the name a part is asked
+/// under now say together.
+#[derive(Clone, Debug)]
+struct Way {
+    /// The aliases that led there.
+    aliases: Vec<Record>,
+    /// How many times an alias led to a name that was asked for anew.
+    hops: u8,
+    /// Every answer on the way had its signatures checked by its server.
+    authentic: bool,
+    /// One of the answers on the way had run out.
+    stale: bool,
+    /// What the servers of the answers on the way said about why they are what they are.
+    errors: Vec<(u16, String)>,
+}
+
+impl Way {
+    /// The way of a part that is asked under the name that is tried.
+    fn new() -> Way {
+        Way { aliases: Vec::new(), hops: 0, authentic: true, stale: false, errors: Vec::new() }
+    }
+
+    /// Takes in what an answer on the way says beyond its records.
+    fn pass(&mut self, answer: &Answer) {
+        self.authentic &= answer.authentic;
+        self.stale |= answer.source == Source::Stale;
+        for error in &answer.errors {
+            if !self.errors.contains(error) {
+                self.errors.push(error.clone());
+            }
+        }
+    }
 }
 
 /// One of the types of a question, on its way to an answer under the name that is tried now.
 enum Part {
     /// Asked of the cache or the servers: under `target`, which is the name that is tried or
     /// the name its aliases led to so far.
-    Asking { target: Name, aliases: Vec<Record>, hops: u8 },
+    Asking { target: Name, way: Way },
     /// Answered.
     Got { answer: Answer, given: bool },
     /// Without an answer.
@@ -296,14 +337,12 @@ struct Query {
     started: Instant,
 }
 
-/// What a lookup is kept under: the question, whether it finds the addresses of a server, in
-/// which case only the servers that have addresses are asked, and whether the name stays on
-/// the network of the host, in which case only the servers of that network are.
+/// What a lookup is kept under: the question as its answer is kept, and whether it finds the
+/// addresses of a server, in which case only the servers that have addresses are asked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LookupKey {
     key: cache::Key,
     finding: bool,
-    confined: bool,
 }
 
 /// Whether a name is asked of the servers of the network of the host alone: a name that means
@@ -324,8 +363,8 @@ struct Lookup {
     server_at: usize,
     round: u8,
     flying: Vec<ExchangeId>,
-    /// The server whose addresses the lookup waits for.
-    blocked: Option<(usize, usize)>,
+    /// The servers whose addresses the lookup waits for.
+    blocked: Vec<(usize, usize)>,
     failure: Error,
     /// The lookup asks the system for a host on the link.
     host: bool,
@@ -380,7 +419,9 @@ enum Known {
 
 enum Launch {
     Sent,
-    Waiting,
+    /// The lookup waits for the addresses of the server, which are to be looked for under the
+    /// name that is given, where nobody looks for them yet.
+    Waiting(Option<Name>),
     Useless,
 }
 
@@ -503,11 +544,15 @@ impl Engine {
         names::candidates(&request.name, rooted, &search, self.config.options.ndots)
     }
 
-    /// What the answer to a question of a request is kept under: the question, and what the
-    /// request or the configuration says of signatures.
-    fn key(&self, question: Question, request: &Request) -> cache::Key {
+    /// What the answer to a question of a request is kept under: the question, what the
+    /// request or the configuration says of signatures, and whether the name stays on the
+    /// network of the host. A name that aliases led to is written in full in the record of
+    /// the alias, and is no name of one label that the program left without the dot of the
+    /// root: `hops` says how many aliases led to it.
+    fn key(&self, question: Question, request: &Request, hops: u8) -> cache::Key {
         let options = &self.config.options;
-        cache::Key { name: question.name, kind: question.kind, class: question.class, dnssec_ok: request.dnssec_ok || options.dnssec_ok, checking_disabled: request.checking_disabled || options.checking_disabled }
+        let confined = confined(&question.name, request.rooted || hops > 0);
+        cache::Key { name: question.name, kind: question.kind, class: question.class, dnssec_ok: request.dnssec_ok || options.dnssec_ok, checking_disabled: request.checking_disabled || options.checking_disabled, confined }
     }
 
     /// Takes a question of the program. What comes of it is read with
@@ -532,23 +577,20 @@ impl Engine {
 
     /// The answers to a question as far as they are known without asking a server: from the
     /// names that standards set apart, the hosts entries and the cache. Nothing, where a
-    /// server would have to be asked.
+    /// server would have to be asked. Looking is no question: nothing is counted.
     pub fn peek(&mut self, request: &Request, now: Instant) -> Option<Vec<Answer>> {
         let candidates = self.candidates(request);
         let (mut own, mut last) = (None, None);
         for candidate in candidates {
             let mut answers = Vec::with_capacity(request.kinds.len());
             for kind in &request.kinds {
-                let (mut target, mut aliases, mut hops) = (candidate.clone(), Vec::new(), 0);
+                let (mut target, mut way) = (candidate.clone(), Way::new());
                 answers.push(loop {
-                    let key = self.key(Question { name: target.clone(), kind: *kind, class: request.class }, request);
+                    let key = self.key(Question { name: target.clone(), kind: *kind, class: request.class }, request, way.hops);
                     let Known::Answer(answer) = self.known(&key, false, now) else { return None };
-                    match follow(&candidate, *kind, &target, &aliases, answer) {
+                    match follow(&candidate, *kind, &target, &way, answer) {
                         Step::Done(answer) => break answer,
-                        Step::On(end, on_way) if hops < MAX_ALIASES => {
-                            aliases.extend(on_way);
-                            (target, hops) = (end, hops + 1);
-                        }
+                        Step::On(end, on) if on.hops <= MAX_ALIASES => (target, way) = (end, on),
                         _ => return None,
                     }
                 });
@@ -569,7 +611,7 @@ impl Engine {
     fn begin(&mut self, id: QueryId, now: Instant) {
         let Some(query) = self.queries.get_mut(&id) else { return };
         let target = query.candidates[query.at].clone();
-        query.parts = query.request.kinds.iter().map(|_| Part::Asking { target: target.clone(), aliases: Vec::new(), hops: 0 }).collect();
+        query.parts = query.request.kinds.iter().map(|_| Part::Asking { target: target.clone(), way: Way::new() }).collect();
         query.chosen = false;
         query.epoch += 1;
         let (epoch, parts) = (query.epoch, query.parts.len());
@@ -589,16 +631,23 @@ impl Engine {
     /// joined.
     fn ask(&mut self, id: QueryId, part: usize, now: Instant) {
         let Some(query) = self.queries.get(&id) else { return };
-        let Part::Asking { target, .. } = &query.parts[part] else { return };
+        let Part::Asking { target, way } = &query.parts[part] else { return };
         let question = Question { name: target.clone(), kind: query.request.kinds[part], class: query.request.class };
-        let (epoch, finding, confined) = (query.epoch, query.finds.is_some(), confined(&question.name, query.request.rooted));
-        let key = self.key(question, &query.request);
+        let (epoch, finding) = (query.epoch, query.finds.is_some());
+        let key = self.key(question, &query.request, way.hops);
         let host = match self.known(&key, true, now) {
-            Known::Answer(answer) => return self.answer_part(id, part, epoch, Ok(answer), now),
+            Known::Answer(answer) => {
+                match answer.source {
+                    Source::Cache => self.stats.cached += 1,
+                    Source::Stale => self.stats.stale += 1,
+                    _ => {}
+                }
+                return self.answer_part(id, part, epoch, Ok(answer), now);
+            }
             Known::Host => true,
             Known::Ask => false,
         };
-        let key = LookupKey { key, finding, confined };
+        let key = LookupKey { key, finding };
         let waiter = (id, part, epoch);
         match self.lookups.get_mut(&key) {
             // Those who waited were given the answer that had run out: so is who comes now.
@@ -609,12 +658,28 @@ impl Engine {
                 }
                 None => self.lookups.get_mut(&key).expect("the lookup that was just found").waiters.push(waiter),
             },
-            Some(lookup) => lookup.waiters.push(waiter),
+            Some(lookup) => {
+                lookup.waiters.push(waiter);
+                // A lookup that renews an answer while it still holds has no timer for the
+                // answer that has run out since: who waits now gets it in time all the same.
+                if lookup.stale_timer.is_none() {
+                    let timer = self.stale_timer(&key, now);
+                    self.lookups.get_mut(&key).expect("the lookup that was just found").stale_timer = timer;
+                }
+            }
             None => self.open_lookup(key, vec![waiter], host, now),
         }
     }
 
-    /// What is known about a question without asking a server.
+    /// The timer that gives the answer that has run out to those who wait for a lookup, where
+    /// the cache has such an answer and gives it.
+    fn stale_timer(&mut self, key: &LookupKey, now: Instant) -> Option<(Instant, u64)> {
+        let stale = self.config.options.cache.stale > Duration::ZERO && self.cache.get(&key.key, now).is_some_and(|hit| hit.stale);
+        stale.then(|| self.timer(now + self.config.options.cache.stale_wait, Timer::Stale(key.clone())))
+    }
+
+    /// What is known about a question without asking a server. A name that standards set
+    /// apart is so in every class: it has addresses in the Internet class alone.
     fn known(&mut self, key: &cache::Key, renew: bool, now: Instant) -> Known {
         let question = &Question { name: key.name.clone(), kind: key.kind, class: key.class };
         let answer = |rcode: Rcode, source: Source, data: Vec<Data>| {
@@ -622,17 +687,18 @@ impl Engine {
             answer.answers = data.into_iter().map(|data| Record { name: question.name.clone(), class: question.class, ttl: 0, data }).collect();
             Known::Answer(answer)
         };
-        if question.class == Class::IN {
-            let special = if self.config.options.special_names { names::special(&question.name) } else { None };
-            match (special, question.kind) {
-                (Some(Special::Loopback), Type::A) => return answer(Rcode::NOERROR, Source::Special, vec![Data::A(Ipv4Addr::LOCALHOST)]),
-                (Some(Special::Loopback), Type::AAAA) => return answer(Rcode::NOERROR, Source::Special, vec![Data::Aaaa(Ipv6Addr::LOCALHOST)]),
-                (Some(Special::Loopback), _) => return answer(Rcode::NOERROR, Source::Special, Vec::new()),
-                (Some(Special::Missing), _) => return answer(Rcode::NXDOMAIN, Source::Special, Vec::new()),
-                (Some(Special::Link), Type::A | Type::AAAA) => return Known::Host,
-                (Some(Special::Link), _) => return answer(Rcode::NXDOMAIN, Source::Special, Vec::new()),
-                (None, _) => {}
-            }
+        let internet = question.class == Class::IN;
+        let special = if self.config.options.special_names { names::special(&question.name) } else { None };
+        match (special, question.kind) {
+            (Some(Special::Loopback), Type::A) if internet => return answer(Rcode::NOERROR, Source::Special, vec![Data::A(Ipv4Addr::LOCALHOST)]),
+            (Some(Special::Loopback), Type::AAAA) if internet => return answer(Rcode::NOERROR, Source::Special, vec![Data::Aaaa(Ipv6Addr::LOCALHOST)]),
+            (Some(Special::Loopback), _) => return answer(Rcode::NOERROR, Source::Special, Vec::new()),
+            (Some(Special::Missing), _) => return answer(Rcode::NXDOMAIN, Source::Special, Vec::new()),
+            (Some(Special::Link), Type::A | Type::AAAA) if internet => return Known::Host,
+            (Some(Special::Link), _) => return answer(Rcode::NXDOMAIN, Source::Special, Vec::new()),
+            (None, _) => {}
+        }
+        if internet {
             let hosts = &self.config.hosts;
             match question.kind {
                 Type::A | Type::AAAA if !hosts.addresses(&question.name).is_empty() => {
@@ -654,17 +720,13 @@ impl Engine {
         }
         match self.cache.get(key, now) {
             Some(hit) if !hit.stale => {
-                self.stats.cached += 1;
                 if hit.low && renew {
                     self.renew(key.clone(), now);
                 }
                 Known::Answer(hit.answer)
             }
             // The servers failed to renew it a moment ago, and are left alone for now.
-            Some(hit) if hit.held => {
-                self.stats.stale += 1;
-                Known::Answer(hit.answer)
-            }
+            Some(hit) if hit.held => Known::Answer(hit.answer),
             _ => Known::Ask,
         }
     }
@@ -672,10 +734,7 @@ impl Engine {
     /// Asks the servers for an answer the cache has and nobody waits for, so that it is new
     /// when it is asked for next.
     fn renew(&mut self, key: cache::Key, now: Instant) {
-        // Whether a name of one label was written with the dot of the root is not kept with
-        // its answer: it is renewed by the servers of the network of the host or not at all.
-        let confined = confined(&key.name, false);
-        let key = LookupKey { key, finding: false, confined };
+        let key = LookupKey { key, finding: false };
         if !self.lookups.contains_key(&key) {
             self.open_lookup(key, Vec::new(), false, now);
         }
@@ -694,7 +753,7 @@ impl Engine {
         let all = || (0..scopes.len()).filter(|scope| usable(*scope));
         match all().filter_map(depth).max() {
             Some(deepest) => all().filter(|scope| depth(*scope) == Some(deepest)).collect(),
-            None => all().filter(|scope| every(*scope) && (!key.confined || scopes[*scope].local)).collect(),
+            None => all().filter(|scope| every(*scope) && (!key.key.confined || scopes[*scope].local)).collect(),
         }
     }
 
@@ -704,15 +763,14 @@ impl Engine {
             // Nobody to ask: a name of the network of the host does not exist where no server
             // of that network is known, and any other name cannot be asked for.
             let question = Question { name: key.key.name.clone(), kind: key.key.kind, class: key.key.class };
-            let result = if key.confined { Ok(Answer::empty(question, Rcode::NXDOMAIN, Source::Special)) } else { Err(Error::NoServers) };
+            let result = if key.key.confined { Ok(Answer::empty(question, Rcode::NXDOMAIN, Source::Special)) } else { Err(Error::NoServers) };
             for (id, part, epoch) in waiters {
                 self.answer_part(id, part, epoch, result.clone(), now);
             }
             return;
         }
-        let stale = self.config.options.cache.stale > Duration::ZERO && self.cache.get(&key.key, now).is_some_and(|hit| hit.stale);
-        let stale_timer = stale.then(|| self.timer(now + self.config.options.cache.stale_wait, Timer::Stale(key.clone())));
-        self.lookups.insert(key.clone(), Lookup { waiters, plan, scope_at: 0, order: None, server_at: 0, round: 0, flying: Vec::new(), blocked: None, failure: Error::NoServers, host, stale_given: false, stale_timer });
+        let stale_timer = self.stale_timer(&key, now);
+        self.lookups.insert(key.clone(), Lookup { waiters, plan, scope_at: 0, order: None, server_at: 0, round: 0, flying: Vec::new(), blocked: Vec::new(), failure: Error::NoServers, host, stale_given: false, stale_timer });
         self.advance_lookup(&key, now);
     }
 
@@ -737,7 +795,7 @@ impl Engine {
         let attempts = self.config.options.attempts.max(1);
         loop {
             let Some(lookup) = self.lookups.get_mut(key) else { return };
-            if !lookup.flying.is_empty() || lookup.blocked.is_some() {
+            if !lookup.flying.is_empty() || !lookup.blocked.is_empty() {
                 return;
             }
             if lookup.host {
@@ -770,16 +828,30 @@ impl Engine {
                         continue;
                     };
                     lookup.server_at += 1;
-                    if !matches!(self.launch(key, scope, server, now), Launch::Useless) {
-                        return;
+                    match self.launch(key, scope, server, now) {
+                        Launch::Useless => {}
+                        Launch::Sent => return,
+                        Launch::Waiting(find) => return self.find(scope, server, find, now),
                     }
                 }
                 Strategy::Race => {
                     let order = order.clone();
                     lookup.round += 1;
-                    let mut launched = false;
+                    let (mut launched, mut finds) = (false, Vec::new());
                     for server in order {
-                        launched |= !matches!(self.launch(key, scope, server, now), Launch::Useless);
+                        match self.launch(key, scope, server, now) {
+                            Launch::Useless => {}
+                            Launch::Sent => launched = true,
+                            Launch::Waiting(find) => {
+                                launched = true;
+                                finds.push((server, find));
+                            }
+                        }
+                    }
+                    // The addresses are looked for once the lookup waits for all of them: a
+                    // search that ends at once moves the lookup on from where it stands.
+                    for (server, find) in finds {
+                        self.find(scope, server, find, now);
                     }
                     if launched {
                         return;
@@ -789,8 +861,8 @@ impl Engine {
         }
     }
 
-    /// Sends the question of a lookup to a server, or has the addresses of the server found
-    /// first.
+    /// Sends the question of a lookup to a server, or has the lookup wait for the addresses
+    /// of the server, which the caller then has looked for with [`find`](Engine::find).
     fn launch(&mut self, key: &LookupKey, scope: usize, server: usize, now: Instant) -> Launch {
         let config = &self.config.scopes[scope].servers[server];
         let state = &mut self.servers[scope][server];
@@ -802,18 +874,18 @@ impl Engine {
             // A lookup that finds the addresses of a server does not wait for those of
             // another.
             let Some(name) = config.name.as_deref().and_then(|name| name.parse::<Name>().ok()).filter(|_| !key.finding) else { return Launch::Useless };
-            state.waiting.push(key.clone());
+            if !state.waiting.contains(key) {
+                state.waiting.push(key.clone());
+            }
             let begin = state.finding.is_none();
             if begin {
                 state.finding = Some((Vec::new(), u32::MAX));
             }
-            if self.config.scopes[scope].strategy == Strategy::Ordered {
-                self.lookups.get_mut(key).expect("the lookup that is launched").blocked = Some((scope, server));
+            let blocked = &mut self.lookups.get_mut(key).expect("the lookup that is launched").blocked;
+            if !blocked.contains(&(scope, server)) {
+                blocked.push((scope, server));
             }
-            if begin {
-                self.open(Request::new(name, Type::A).kinds(&[Type::A, Type::AAAA]).rooted(), Some((scope, server)), now);
-            }
-            return Launch::Waiting;
+            return Launch::Waiting(begin.then_some(name));
         };
         let address = SocketAddr::new(addresses[state.address_at % addresses.len()], config.port);
         let transport = match config.protocol {
@@ -826,6 +898,14 @@ impl Engine {
         };
         self.send(key, (scope, server), address, transport, false, now);
         Launch::Sent
+    }
+
+    /// Looks for the addresses of a server under its name, where `name` says that nobody
+    /// looks for them yet.
+    fn find(&mut self, scope: usize, server: usize, name: Option<Name>, now: Instant) {
+        if let Some(name) = name {
+            self.open(Request::new(name, Type::A).kinds(&[Type::A, Type::AAAA]).rooted(), Some((scope, server)), now);
+        }
     }
 
     /// The cookie the resolver shows to a server: one for each address, another under each
@@ -910,8 +990,13 @@ impl Engine {
             state.cookies.push((flying.address.ip(), cookie.to_vec()));
         }
         let asked_with_edns = flying.query.edns.is_some();
-        if response.truncated && flying.transport == Transport::Udp {
-            // What did not fit into a datagram is asked for again on a connection.
+        if response.truncated {
+            // What did not fit into a datagram is asked for again on a connection. On a
+            // connection everything fits, and an answer that says it is cut short is no
+            // answer (RFC 2181, section 9).
+            if flying.transport != Transport::Udp {
+                return self.server_failed(flying, Error::Malformed, now);
+            }
             return self.send(&flying.lookup, server, flying.address, Transport::Tcp, flying.cookie_retried, now);
         }
         match response.rcode {
@@ -1026,14 +1111,13 @@ impl Engine {
             return;
         }
         let (candidate, kind) = (&query.candidates[query.at], query.request.kinds[part]);
-        let Part::Asking { target, aliases, hops } = &mut query.parts[part] else { return };
+        let Part::Asking { target, way } = &mut query.parts[part] else { return };
         let next = match result {
             Err(error) => Part::Failed(error),
-            Ok(answer) => match follow(candidate, kind, target, aliases, answer) {
+            Ok(answer) => match follow(candidate, kind, target, way, answer) {
                 Step::Done(answer) => Part::Got { answer, given: false },
-                Step::On(end, on_way) if *hops < MAX_ALIASES => {
-                    aliases.extend(on_way);
-                    (*target, *hops) = (end, *hops + 1);
+                Step::On(end, on) if on.hops <= MAX_ALIASES => {
+                    (*target, *way) = (end, on);
                     return self.ask(id, part, now);
                 }
                 _ => Part::Failed(Error::Aliases),
@@ -1151,9 +1235,7 @@ impl Engine {
         let (has, waiting) = (!state.found.is_empty(), std::mem::take(&mut state.waiting));
         for key in waiting {
             let Some(lookup) = self.lookups.get_mut(&key) else { continue };
-            if lookup.blocked == Some(server) {
-                lookup.blocked = None;
-            }
+            lookup.blocked.retain(|other| *other != server);
             // A lookup that has moved on to another scope no longer wants the server.
             if has && lookup.plan.get(lookup.scope_at) == Some(&server.0) {
                 self.launch(&key, server.0, server.1, now);
@@ -1258,7 +1340,7 @@ impl Engine {
             let mut again = Vec::new();
             for (index, part) in query.parts.iter_mut().enumerate() {
                 if matches!(part, Part::Asking { .. }) {
-                    *part = Part::Asking { target: candidate.clone(), aliases: Vec::new(), hops: 0 };
+                    *part = Part::Asking { target: candidate.clone(), way: Way::new() };
                     again.push(index);
                 }
             }
@@ -1277,31 +1359,41 @@ enum Step {
     /// The answer to give: the aliases that led here in front of its records.
     Done(Answer),
     /// The aliases end at a name the answer has no records for: that name is asked for next,
-    /// and these are the aliases that led to it.
-    On(Name, Vec<Record>),
+    /// along the way that leads to it.
+    On(Name, Way),
     /// The aliases lead back to a name that was passed already.
     Round,
 }
 
 /// Works out what the answer to `kind` under `target` comes to, for a question that was asked
-/// under `candidate` and has come to `target` through `aliases`.
-fn follow(candidate: &Name, kind: Type, target: &Name, aliases: &[Record], answer: Answer) -> Step {
-    let end = answer.name().clone();
+/// under `candidate` and has come to `target` along `way`.
+///
+/// The answer that is given says what every answer on the way says: that the signatures were
+/// checked only where they were checked for all of them, that it ran out where one of them
+/// did, and the errors of each.
+fn follow(candidate: &Name, kind: Type, target: &Name, way: &Way, answer: Answer) -> Step {
+    let (names, round) = answer.way();
+    if round {
+        return Step::Round;
+    }
+    let end = names[names.len() - 1].clone();
     // The records that lie on the way from the name that was asked for to the end of its
     // aliases; what else a server put into its answer is left out.
-    let mut way = vec![target.clone()];
-    while let Some(Record { data: Data::Cname(next), .. }) = answer.answers.iter().find(|record| record.name == *way.last().expect("a way that starts") && matches!(record.data, Data::Cname(_)))
-        && !matches!(kind, Type::CNAME | Type::ANY)
-        && !way.contains(next)
-    {
-        way.push(next.clone());
-    }
-    let on_way = |record: &&Record| way.contains(&record.name);
+    let on_way: HashSet<&Name> = names.into_iter().collect();
+    let records: Vec<Record> = answer.answers.iter().filter(|record| record.class == answer.question.class && on_way.contains(&record.name)).cloned().collect();
     let proven = answer.authorities.iter().any(|record| matches!(record.data, Data::Soa(_)));
+    let mut way = way.clone();
+    way.pass(&answer);
     if answer.rcode == Rcode::NOERROR && !answer.has_data() && end != *target && !proven {
-        let passed = end == *candidate || aliases.iter().any(|record| record.name == end);
-        return if passed { Step::Round } else { Step::On(end, answer.answers.iter().filter(on_way).cloned().collect()) };
+        let passed = end == *candidate || way.aliases.iter().any(|record| record.name == end);
+        if passed {
+            return Step::Round;
+        }
+        way.aliases.extend(records);
+        way.hops += 1;
+        return Step::On(end, way);
     }
-    let answers = aliases.iter().chain(answer.answers.iter().filter(on_way)).cloned().collect();
-    Step::Done(Answer { question: Question { name: candidate.clone(), kind, class: answer.question.class }, answers, ..answer })
+    way.aliases.extend(records);
+    let source = if way.stale { Source::Stale } else { answer.source };
+    Step::Done(Answer { question: Question { name: candidate.clone(), kind, class: answer.question.class }, answers: way.aliases, authentic: way.authentic, errors: way.errors, source, ..answer })
 }

@@ -9,8 +9,9 @@ use crate::random::Key as HashKey;
 use crate::time::Instant;
 use crate::wire::{Class, Data, Name, Record, Type};
 
-/// What an answer is kept under: the question, whether signatures were asked for with it, and
-/// whether the servers were asked to answer whether the signatures hold or not.
+/// What an answer is kept under: the question, whether signatures were asked for with it,
+/// whether the servers were asked to answer whether the signatures hold or not, and whether
+/// the name was asked of the servers of the network of the host alone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     pub name: Name,
@@ -18,6 +19,7 @@ pub(crate) struct Key {
     pub class: Class,
     pub dnssec_ok: bool,
     pub checking_disabled: bool,
+    pub confined: bool,
 }
 
 /// An answer the cache has.
@@ -114,14 +116,16 @@ impl Cache {
         self.bytes
     }
 
-    /// Keeps an answer for as long as its records say. Returns whether it is kept.
+    /// Keeps an answer for as long as its records say, in the place of the answer that was
+    /// kept for the question before. Returns whether it is kept: an answer that may not be
+    /// kept, or is too large to, still takes the place of the one before.
     pub fn insert(&mut self, key: Key, answer: &Answer, now: Instant) -> bool {
+        self.remove(&key);
         let Some(lifetime) = lifetime(answer, &self.options) else { return false };
         let size = size(&key, answer);
         if size > self.options.size {
             return false;
         }
-        self.remove(&key);
         self.uses += 1;
         let slot = Slot { key: key.clone(), answer: answer.clone(), stored: now, lifetime, recheck: Instant::ZERO, used: self.uses, size };
         let at = match self.free.pop() {
@@ -150,7 +154,7 @@ impl Cache {
         let at = *self.index.get(key)?;
         let slot = self.slots[at].as_mut().expect("a slot that the index names");
         let age = now.since(slot.stored);
-        if age >= slot.lifetime + self.options.stale {
+        if age >= slot.lifetime.saturating_add(self.options.stale) {
             self.remove(key);
             return None;
         }
@@ -168,7 +172,7 @@ impl Cache {
             let passed = u32::try_from(age.as_secs()).unwrap_or(u32::MAX);
             slot.answer.kept(Source::Cache, |ttl| ttl.saturating_sub(passed).max(1))
         };
-        let low = !stale && self.options.prefetch && (slot.lifetime - age) * 10 <= slot.lifetime;
+        let low = !stale && self.options.prefetch && (slot.lifetime - age).saturating_mul(10) <= slot.lifetime;
         Some(Hit { answer, stale, low, held: stale && now < slot.recheck })
     }
 
@@ -218,7 +222,7 @@ mod tests {
     }
 
     fn key(text: &str) -> Key {
-        Key { name: name(text), kind: Type::A, class: Class::IN, dnssec_ok: false, checking_disabled: false }
+        Key { name: name(text), kind: Type::A, class: Class::IN, dnssec_ok: false, checking_disabled: false, confined: false }
     }
 
     fn positive(text: &str, ttl: u32) -> Answer {
