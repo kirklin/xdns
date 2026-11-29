@@ -13,11 +13,11 @@ use crate::error::{Error, Result};
 use crate::hosts::Hosts;
 use crate::io::Runtime;
 use crate::random::{self, Numbers};
-use crate::sort;
 use crate::sync::{block_on, lock};
-use crate::time::Clock;
+use crate::time::{Clock, Instant};
 use crate::transport::Security;
-use crate::wire::{Data, Mx, Name, Srv, Svcb, Type};
+use crate::wire::{Data, Mx, Name, Srv, Svcb, Type, param};
+use crate::{names, sort};
 
 /// How many times a service binding that says the service is found under another name is
 /// followed there (RFC 9460, section 3).
@@ -110,7 +110,8 @@ impl Builder {
             gone: false,
             reset: false,
             watchers: Vec::new(),
-            numbers: Numbers::new(seed),
+            numbers: Numbers::order(seed),
+            wakers: Vec::new(),
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), clock: self.clock.unwrap_or_else(Clock::real), runtime });
         Ok((Resolver { shared: shared.clone() }, Driver::new(shared, follow, self.security)))
@@ -162,31 +163,48 @@ impl std::fmt::Debug for Resolver {
 
 impl Clone for Resolver {
     fn clone(&self) -> Resolver {
-        lock(&self.shared.state).handles += 1;
+        self.shared.lock().handles += 1;
         Resolver { shared: self.shared.clone() }
     }
 }
 
 impl Drop for Resolver {
     fn drop(&mut self) {
-        let mut state = lock(&self.shared.state);
-        state.handles -= 1;
-        if state.handles == 0 {
-            state.wake_driver();
+        self.shared.lock().let_go();
+    }
+}
+
+impl State {
+    /// One of the resolvers or of the questions that keep the driver going is gone.
+    fn let_go(&mut self) {
+        self.handles -= 1;
+        if self.handles == 0 {
+            self.wake_driver();
         }
     }
 }
 
-/// A question that is being asked. Letting go of it lets go of the question.
+/// A question that is being asked, which keeps the driver going until it ends. Letting go of
+/// it lets go of the question.
 struct Asking {
     shared: Arc<Shared>,
     id: QueryId,
 }
 
 impl Asking {
+    /// Has the task that waits for the next answer woken at `at`, whether an answer has come
+    /// by then or not. The driver keeps the time: a task on any thread can wait.
+    fn alarm(&self, at: Instant) {
+        let mut state = self.shared.lock();
+        if let Some(slot) = state.slots.get_mut(&self.id) {
+            slot.alarm = Some(at);
+            state.wake_driver();
+        }
+    }
+
     /// The next answer; nothing when all were given.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Answer>>> {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         let slot = state.slots.get_mut(&self.id).expect("the slot of a question that is being asked");
         if let Some(answer) = slot.answers.pop_front() {
             return Poll::Ready(Some(Ok(answer)));
@@ -217,25 +235,16 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         state.slots.remove(&self.id);
         state.engine.cancel(self.id);
+        state.let_go();
     }
-}
-
-/// The name a text stands for, and whether it was written with the dot of the root. A name
-/// with letters outside ASCII is turned into its ASCII form first (UTS 46).
-fn named(text: &str) -> Result<(Name, bool)> {
-    if text.is_ascii() {
-        return Name::from_text(text).map_err(|_| Error::Invalid);
-    }
-    let ascii = idna::domain_to_ascii(text).map_err(|_| Error::Invalid)?;
-    Name::from_text(&ascii).map_err(|_| Error::Invalid)
 }
 
 /// The request for some types of a name that is given as text.
 fn request(text: &str, kinds: &[Type]) -> Result<Request> {
-    let (name, rooted) = named(text)?;
+    let (name, rooted) = names::named(text).ok_or(Error::Invalid)?;
     // What is asked of a server alone, and not of a resolver, is not asked.
     if kinds.iter().any(|kind| matches!(*kind, Type::OPT | Type::AXFR | Type::IXFR)) {
         return Err(Error::Invalid);
@@ -270,12 +279,13 @@ impl Resolver {
     /// Asks a question. Every answer is in the slot of the question by the time this returns,
     /// where the engine had it at hand.
     fn start(&self, request: Request) -> Result<Asking> {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         if state.gone {
             return Err(Error::Closed);
         }
         let id = state.engine.start(request, self.shared.clock.now());
         state.slots.insert(id, Slot::default());
+        state.handles += 1;
         state.pump();
         state.wake_driver();
         Ok(Asking { shared: self.shared.clone(), id })
@@ -291,9 +301,17 @@ impl Resolver {
     }
 
     /// The answers to a request as far as they are known without asking a server, or
-    /// [`Error::WouldBlock`].
+    /// [`Error::WouldBlock`]. A request without types is [`Error::Invalid`], as when it is
+    /// asked, and after whatever drove the resolver has ended every request is
+    /// [`Error::Closed`].
     pub fn try_ask(&self, request: &Request) -> Result<Vec<Answer>> {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
+        if state.gone {
+            return Err(Error::Closed);
+        }
+        if request.kinds.is_empty() {
+            return Err(Error::Invalid);
+        }
         let now = self.shared.clock.now();
         state.engine.peek(request, now).ok_or(Error::WouldBlock)
     }
@@ -438,7 +456,7 @@ impl Resolver {
             if matches!(hosts.as_slice(), [only] if only.target.is_root()) {
                 return Err(Error::NoData);
             }
-            sort::services(&mut hosts, &mut lock(&shared.state).numbers);
+            sort::services(&mut hosts, &mut shared.lock().numbers);
             Ok(hosts)
         }
     }
@@ -501,28 +519,41 @@ impl Resolver {
         let first = request(name, &[kind]);
         async move {
             let mut request = first?;
+            let mut passed: Vec<Name> = Vec::new();
             for _ in 0..=MAX_SERVICE_ALIASES {
                 let answer = resolver.start(request.clone())?.all().await?.remove(0);
                 let owner = answer.name().clone();
-                let mut bindings: Vec<&Svcb> = answer
+                let found: Vec<&Svcb> = answer
                     .data()
                     .filter_map(|record| match &record.data {
                         Data::Svcb(svcb) | Data::Https(svcb) => Some(svcb),
                         _ => None,
                     })
                     .collect();
-                if bindings.is_empty() {
+                if found.is_empty() {
                     return Err(absent(std::slice::from_ref(&answer)));
                 }
                 // With a binding that names another place, the others are passed over (RFC
                 // 9460, section 2.4.2); several of them are one way each to the same service.
-                if let Some(alias) = bindings.iter().find(|binding| binding.is_alias()) {
+                if let Some(alias) = found.iter().find(|binding| binding.is_alias()) {
                     // The root as the other place says that the service is not there.
                     if alias.target.is_root() {
                         return Err(Error::NoData);
                     }
+                    // A place that was passed already leads round.
+                    passed.push(owner);
+                    if passed.contains(&alias.target) {
+                        return Err(Error::Aliases);
+                    }
                     request = Request::new(alias.target.clone(), kind).rooted();
                     continue;
+                }
+                // A binding whose parameters contradict one another is not used (RFC 9460,
+                // section 2.4.3): one that says the service does not speak the protocol of its
+                // scheme names the protocols it speaks (section 7.1.1).
+                let mut bindings: Vec<&Svcb> = found.into_iter().filter(|binding| binding.param(param::NO_DEFAULT_ALPN).is_none() || !binding.alpn().is_empty()).collect();
+                if bindings.is_empty() {
+                    return Err(Error::NoData);
                 }
                 bindings.sort_by_key(|binding| binding.priority);
                 // The root as the target stands for the name the binding is kept at.
@@ -535,7 +566,7 @@ impl Resolver {
     /// Lets go of every answer that is kept and of every connection to a server, as a program
     /// does that knows the host has moved to another network.
     pub fn reset(&self) {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         state.engine.flush();
         state.reset = true;
         state.wake_driver();
@@ -545,7 +576,7 @@ impl Resolver {
     /// anew under it, and nothing that was learned under the old one is kept. A resolver that
     /// goes by the settings of the host takes those again when they change.
     pub fn reconfigure(&self, config: Config) {
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         state.engine.reconfigure(config, self.shared.clock.now());
         state.reset = true;
         state.pump();
@@ -554,19 +585,19 @@ impl Resolver {
 
     /// The configuration the resolver works with now.
     pub fn config(&self) -> Config {
-        lock(&self.shared.state).engine.config().clone()
+        self.shared.lock().engine.config().clone()
     }
 
     /// What the resolver has counted.
     pub fn stats(&self) -> Stats {
-        lock(&self.shared.state).engine.stats()
+        self.shared.lock().engine.stats()
     }
 
     /// What happens inside from now on: every server that is asked, and every question that
     /// is answered.
     pub fn events(&self) -> Events {
         let watched = Arc::new(Mutex::new(Watched::default()));
-        let mut state = lock(&self.shared.state);
+        let mut state = self.shared.lock();
         lock(&watched).ended = state.gone;
         state.watchers.push(Arc::downgrade(&watched));
         Events(watched)
@@ -649,8 +680,8 @@ pub struct Addresses {
     ready: std::collections::VecDeque<IpAddr>,
     /// The answers that came, for the error that is given when none of them has an address.
     answers: Vec<Answer>,
-    /// The IPv4 addresses that are held back, and the timer that lets them go.
-    delay: Option<(Vec<IpAddr>, crate::sync::BoxFuture<()>)>,
+    /// The IPv4 addresses that are held back, and when they go.
+    delay: Option<(Vec<IpAddr>, Instant)>,
     /// An address was given.
     given: bool,
 }
@@ -710,7 +741,7 @@ impl Addresses {
                         let held = self.delay.take().map(|(held, _)| held).unwrap_or_default();
                         self.queue(found.into_iter().chain(held).collect());
                     } else if self.answers.len() == 1 && !found.is_empty() {
-                        self.delay = Some((found, self.resolver.shared.runtime.sleep(RESOLUTION_DELAY)));
+                        self.delay = Some((found, self.resolver.shared.clock.now() + RESOLUTION_DELAY));
                     } else {
                         self.queue(found);
                     }
@@ -728,9 +759,14 @@ impl Addresses {
                     }
                 }
                 Poll::Pending => {
-                    // Nothing came: the addresses that are held back go when their time is up.
-                    let up = self.delay.as_mut().is_some_and(|(_, timer)| timer.as_mut().poll(cx).is_ready());
-                    let Some((held, _)) = self.delay.take_if(|_| up) else { return Poll::Pending };
+                    // Nothing came: the addresses that are held back go when their time is up,
+                    // and the driver wakes whoever waits for them then.
+                    let Some((_, at)) = self.delay else { return Poll::Pending };
+                    if self.resolver.shared.clock.now() < at {
+                        asking.alarm(at);
+                        return Poll::Pending;
+                    }
+                    let (held, _) = self.delay.take().expect("addresses that are held back");
                     self.queue(held);
                 }
             }

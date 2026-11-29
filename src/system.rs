@@ -2,9 +2,9 @@
 //! and followed as they change.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use hostnet::resolvers::Resolvers;
 use hostnet::{Family, Monitor, Watcher};
@@ -12,9 +12,14 @@ use hostnet::{Family, Monitor, Watcher};
 use crate::config::{Config, Options, Scope, Server};
 use crate::driver::Follow;
 use crate::hosts::Hosts;
+use crate::io::Runtime;
+use crate::names;
+use crate::sync::BoxFuture;
+use crate::wire::Name;
 
-/// How often at most the hosts file is looked at for a change.
-const HOSTS_CHECK: Duration = Duration::from_secs(5);
+/// How often the files that the settings of the host are read from are looked at for a
+/// change, which the system tells nobody of.
+const FILES_CHECK: Duration = Duration::from_secs(5);
 
 /// Where the system keeps its hosts entries.
 fn hosts_path() -> PathBuf {
@@ -24,48 +29,45 @@ fn hosts_path() -> PathBuf {
     PathBuf::from("/etc/hosts")
 }
 
+/// When a file was last written; nothing for a host without the file.
+fn written(path: &Path) -> io::Result<Option<SystemTime>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.modified().map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The hosts file as it was read last.
 struct HostsFile {
     path: PathBuf,
     modified: Option<SystemTime>,
     hosts: Hosts,
-    checked: Instant,
 }
 
 impl HostsFile {
     fn read() -> io::Result<HostsFile> {
-        let mut file = HostsFile { path: hosts_path(), modified: None, hosts: Hosts::new(), checked: Instant::now() };
+        let mut file = HostsFile { path: hosts_path(), modified: None, hosts: Hosts::new() };
         file.load()?;
         Ok(file)
     }
 
-    /// When the file was last written; nothing for a host without the file.
-    fn written(&self) -> io::Result<Option<SystemTime>> {
-        match std::fs::metadata(&self.path) {
-            Ok(metadata) => metadata.modified().map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
+    /// Reads the file, and notes when it was written once what was written is read.
     fn load(&mut self) -> io::Result<()> {
-        self.modified = self.written()?;
-        self.hosts = match self.modified {
+        let modified = written(&self.path)?;
+        let hosts = match modified {
             Some(_) => Hosts::parse(&String::from_utf8_lossy(&std::fs::read(&self.path)?)),
             None => Hosts::new(),
         };
+        (self.modified, self.hosts) = (modified, hosts);
         Ok(())
     }
 
-    /// Reads the file again if it was written since it was read, looking no more often than
-    /// every few seconds. Says whether it was read again. A file that cannot be read at that
-    /// moment keeps the entries it had.
+    /// Reads the file again if it was written since it was read, and says whether it was read
+    /// again. A file that cannot be read at that moment keeps the entries it had, and is read
+    /// again at the next look.
     fn refresh(&mut self) -> bool {
-        if self.checked.elapsed() < HOSTS_CHECK {
-            return false;
-        }
-        self.checked = Instant::now();
-        matches!(self.written(), Ok(written) if written != self.modified) && self.load().is_ok()
+        matches!(written(&self.path), Ok(written) if written != self.modified) && self.load().is_ok()
     }
 }
 
@@ -98,23 +100,30 @@ fn scopes(mut resolvers: Vec<Resolvers>, monitor: Option<&Monitor>) -> Vec<Scope
         None => 0,
         Some(link) => defaults.iter().position(|of| *of == link).map_or(3, |position| 1 + position),
     });
-    let scope = |resolvers: Resolvers| Scope {
-        servers: resolvers.servers.iter().map(|server| Server::plain(*server)).collect(),
-        search: resolvers.search.iter().filter_map(|domain| domain.parse().ok()).collect(),
-        domains: resolvers.domains.iter().filter_map(|domain| domain.parse().ok()).collect(),
-        link: resolvers.link,
-        local: true,
-        ..Scope::default()
+    let names = |domains: &[String]| -> Vec<Name> { domains.iter().filter_map(|domain| names::named(domain)).map(|(name, _)| name).collect() };
+    let scope = |resolvers: Resolvers| {
+        let domains = names(&resolvers.domains);
+        // Resolvers for some domains, of which none is a name, are for no name at all.
+        if domains.is_empty() && !resolvers.domains.is_empty() {
+            return None;
+        }
+        Some(Scope { servers: resolvers.servers.iter().map(|server| Server::plain(*server)).collect(), search: names(&resolvers.search), domains, link: resolvers.link, local: true, ..Scope::default() })
     };
-    resolvers.into_iter().filter(|resolvers| !resolvers.servers.is_empty()).map(scope).collect()
+    resolvers.into_iter().filter(|resolvers| !resolvers.servers.is_empty()).filter_map(scope).collect()
 }
 
 /// The settings of the host, put behind what the program set up itself.
 pub(crate) struct System {
     base: Config,
     resolvers: Option<Watcher<Resolvers>>,
+    /// The resolvers as the system told of them last.
+    known: Vec<Resolvers>,
     monitor: Option<Monitor>,
     hosts: HostsFile,
+    /// How queries are made, as the file of the system that says so said it last.
+    options: Options,
+    /// The timer that has the files looked at again.
+    check: Option<BoxFuture<()>>,
 }
 
 impl System {
@@ -126,28 +135,42 @@ impl System {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
             Err(error) => return Err(error),
         };
-        Ok(System { base, resolvers: Some(hostnet::resolvers::watch()?), monitor, hosts: HostsFile::read()? })
+        let resolvers = hostnet::resolvers::watch()?;
+        let options = options(base.options.clone());
+        Ok(System { known: resolvers.snapshot(), resolvers: Some(resolvers), monitor, hosts: HostsFile::read()?, options, check: None, base })
     }
 
     /// The configuration as the host is now: the scopes and hosts entries of the program in
     /// front of those of the host.
     pub fn config(&self) -> Config {
         let mut config = self.base.clone();
-        let resolvers = self.resolvers.as_ref().map(Watcher::snapshot).unwrap_or_default();
-        config.scopes.extend(scopes(resolvers, self.monitor.as_ref()));
+        config.scopes.extend(scopes(self.known.clone(), self.monitor.as_ref()));
         config.hosts.extend(&self.hosts.hosts);
-        config.options = options(config.options);
+        config.options = self.options.clone();
         config
+    }
+
+    /// Looks at the files the settings are read from, and says whether what they say has
+    /// changed.
+    fn refresh(&mut self) -> bool {
+        let hosts = self.hosts.refresh();
+        let options = options(self.base.options.clone());
+        let changed = options != self.options;
+        self.options = options;
+        hosts || changed
     }
 }
 
 impl Follow for System {
-    fn poll_change(&mut self, cx: &mut Context<'_>) -> Poll<Config> {
+    fn poll_change(&mut self, cx: &mut Context<'_>, runtime: &dyn Runtime) -> Poll<Config> {
         let mut changed = false;
         while let Some(watcher) = &mut self.resolvers {
             match watcher.poll_next(cx) {
-                Poll::Ready(Ok(_)) => changed = true,
-                // The system no longer tells of its resolvers: the ones that are known stay.
+                Poll::Ready(Ok(_)) => {
+                    self.known = watcher.snapshot();
+                    changed = true;
+                }
+                // The system no longer tells of its resolvers: the ones it told of last stay.
                 Poll::Ready(Err(_)) => self.resolvers = None,
                 Poll::Pending => break,
             }
@@ -159,7 +182,15 @@ impl Follow for System {
                 Poll::Pending => {}
             }
         }
-        changed |= self.hosts.refresh();
+        // The file of the resolvers that has changed may say something else of how queries are
+        // made too.
+        if changed {
+            self.options = options(self.base.options.clone());
+        }
+        while self.check.get_or_insert_with(|| runtime.sleep(FILES_CHECK)).as_mut().poll(cx).is_ready() {
+            self.check = None;
+            changed |= self.refresh();
+        }
         if changed { Poll::Ready(self.config()) } else { Poll::Pending }
     }
 }
@@ -191,6 +222,44 @@ mod tests {
         let domains = |index: usize| scopes[index].domains.iter().map(Name::to_string).collect::<Vec<_>>();
         assert_eq!((domains(0), domains(1), domains(2)), (Vec::<String>::new(), vec!["corp.example.".to_owned(), "lab.example.".to_owned()], vec!["home.example.".to_owned(), ".".to_owned()]));
         assert_eq!(scopes[2].domains[1], Name::root());
+    }
+
+    #[test]
+    fn resolvers_for_domains_none_of_which_is_a_name_are_for_no_name() {
+        let broken = set(Some(7), &["10.0.0.53"], &[]).domains(&["bad..name"]);
+        let mixed = set(Some(8), &["10.1.0.53"], &[]).domains(&["bad..name", "corp.example", "bücher.example"]);
+        let scopes = scopes(vec![set(None, &["192.0.2.1"], &[]), broken, mixed], None);
+        assert_eq!(scopes.iter().map(|scope| scope.link).collect::<Vec<_>>(), [None, Some(8)]);
+        assert_eq!(scopes[1].domains, ["corp.example".parse::<Name>().unwrap(), "xn--bcher-kva.example".parse().unwrap()]);
+    }
+
+    #[test]
+    fn the_resolvers_the_system_told_of_last_stay_when_it_tells_no_more() {
+        let mut system = System::new(Config::default()).unwrap();
+        let before = system.config();
+        // The watcher of the system has failed.
+        system.resolvers = None;
+        assert_eq!(system.config().scopes, before.scopes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hosts_file_that_cannot_be_read_for_a_moment_is_read_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("xdns-hosts-{}", std::process::id()));
+        std::fs::write(&path, "192.0.2.1 first.test\n").unwrap();
+        let mut file = HostsFile { path: path.clone(), modified: None, hosts: Hosts::new() };
+        file.load().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // The file is written anew, and cannot be read when it is looked at.
+        std::fs::write(&path, "192.0.2.2 second.test\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = file.refresh();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // One who may read every file has read it then; anyone else reads it now.
+        assert!(read || file.refresh());
+        assert_eq!(file.hosts.addresses(&"second.test".parse().unwrap()), ["192.0.2.2".parse::<std::net::IpAddr>().unwrap()]);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use crate::names;
 use crate::wire::Name;
 
 /// Names with their addresses, and addresses with their names.
@@ -28,14 +29,15 @@ impl Hosts {
     /// What the text of a hosts file says: on each line an address and the names it has, the
     /// first of them the one the address is known by; everything behind a `#` is a remark.
     /// A line whose first word is no address is passed over, and so is a word that is no
-    /// name.
+    /// name. A name with letters outside ASCII is kept in its ASCII form (UTS 46), the form
+    /// it is asked for in.
     pub fn parse(text: &str) -> Hosts {
         let mut hosts = Hosts::new();
         for line in text.lines() {
             let mut words = line.split('#').next().unwrap_or_default().split_whitespace();
             // The zone behind a link-local address says which interface, not which host.
             let Some(address) = words.next().and_then(|word| word.split('%').next()).and_then(|word| word.parse::<IpAddr>().ok()) else { continue };
-            for name in words.filter_map(|word| word.parse::<Name>().ok()) {
+            for (name, _) in words.filter_map(names::named) {
                 hosts.insert(name, address);
             }
         }
@@ -122,6 +124,14 @@ not-an-address  name
         assert_eq!(hosts.addresses(&name("good")), [ip("192.0.2.11")]);
         assert!(hosts.addresses(&name("name")).is_empty() && hosts.names(ip("192.0.2.9")).is_empty());
         assert!(!hosts.is_empty() && Hosts::parse("# nothing\n\n").is_empty());
+    }
+
+    #[test]
+    fn a_name_outside_ascii_is_known_in_the_form_it_is_asked_for_in() {
+        let hosts = Hosts::parse("192.0.2.20 bücher.example 例子.测试\n192.0.2.21 xn--bcher-kva.example");
+        assert_eq!(hosts.addresses(&name("xn--bcher-kva.example")), [ip("192.0.2.20"), ip("192.0.2.21")]);
+        assert_eq!(hosts.addresses(&name("xn--fsqu00a.xn--0zwm56d")), [ip("192.0.2.20")]);
+        assert_eq!(hosts.names(ip("192.0.2.20")), [name("xn--bcher-kva.example"), name("xn--fsqu00a.xn--0zwm56d")]);
     }
 
     #[test]

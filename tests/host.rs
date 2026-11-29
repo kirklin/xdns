@@ -94,19 +94,19 @@ async fn the_resolver_follows_the_settings_of_the_host() {
     // What was learned from the old resolver is gone with it.
     assert_eq!(resolver.query("www.corp.test.", Type::A).await.unwrap().rcode, Rcode::NXDOMAIN);
 
-    // A name is added to the hosts of the machine: within seconds the resolver knows it.
+    // Only how queries are made changes, which the system tells nobody of: within seconds the
+    // resolver goes by it.
+    std::fs::write(RESOLVERS, "nameserver 127.0.0.2\nsearch lan.test\noptions ndots:4 timeout:2\n").unwrap();
+    let config = until(&resolver, |config| config.options.ndots == 4).await;
+    assert_eq!((config.options.timeout, config.scopes[0].servers.as_slice()), (Duration::from_secs(2), &[Server::plain(ip("127.0.0.2"))][..]));
+
+    // A name is added to the hosts of the machine: within seconds the resolver knows it,
+    // without being asked anything in the meantime.
     let mut hosts = std::fs::read_to_string(HOSTS).unwrap();
     hosts.push_str("\n192.0.2.77 fresh.test\n");
     std::fs::write(HOSTS, hosts).unwrap();
-    for _ in 0..100 {
-        // Each question has the resolver look at the file, no more often than every few
-        // seconds.
-        if resolver.lookup_ip("fresh.test").await == Ok(vec![ip("192.0.2.77")]) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    panic!("the resolver did not see the new name: {:?}", resolver.lookup_ip("fresh.test").await);
+    until(&resolver, |config| !config.hosts.addresses(&"fresh.test".parse().unwrap()).is_empty()).await;
+    assert_eq!(resolver.lookup_ip("fresh.test").await.unwrap(), [ip("192.0.2.77")]);
 }
 
 /// Runs a command of the system, which has to succeed.

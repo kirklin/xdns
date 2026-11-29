@@ -24,6 +24,16 @@ fn parsed(text: &str) -> Name {
     text.parse().expect("a name")
 }
 
+/// The name a text stands for, and whether it was written with the dot of the root; nothing
+/// for a text that is no name. A name with letters outside ASCII is turned into its ASCII
+/// form first (UTS 46), as the names that are asked for are.
+pub(crate) fn named(text: &str) -> Option<(Name, bool)> {
+    if text.is_ascii() {
+        return Name::from_text(text).ok();
+    }
+    Name::from_text(&idna::domain_to_ascii(text).ok()?).ok()
+}
+
 /// What a name that standards set apart is answered with; nothing for every other name.
 pub(crate) fn special(name: &Name) -> Option<Special> {
     static NAMES: OnceLock<[(Name, Special); 4]> = OnceLock::new();

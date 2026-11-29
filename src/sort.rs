@@ -42,8 +42,13 @@ fn policy(address: IpAddr) -> (u8, u8) {
 }
 
 /// How far an address reaches (RFC 6724, section 3.1): 2 for the link, 5 for the site, 14 for
-/// the world; for a multicast address, what the address itself says.
+/// the world; for a multicast address, what the address itself says. An IPv4 address in the
+/// form of IPv6 reaches as far as the IPv4 address.
 fn scope(address: IpAddr) -> u8 {
+    let address = match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        IpAddr::V4(_) => address,
+    };
     match address {
         // IPv4 addresses of the link and of the host reach the link; every other one, private
         // ones included, counts as reaching the world (section 3.2).
@@ -63,8 +68,8 @@ fn scope(address: IpAddr) -> u8 {
 /// The rules that need what a resolver does not know are left out: whether an address of the
 /// host is deprecated, whether it is a home address, and whether the path is a tunnel. The
 /// longest matching prefix decides between IPv6 addresses alone, within the 64 bits of a
-/// network: for IPv4 addresses the length of the network is not known, and the order of the
-/// server stands.
+/// network: for IPv4 addresses, those in the form of IPv6 among them, the length of the
+/// network is not known, and the order of the server stands.
 pub fn addresses(addresses: &mut [IpAddr], source: impl Fn(IpAddr) -> Option<IpAddr>) {
     let mut keyed: Vec<(IpAddr, Option<IpAddr>)> = addresses.iter().map(|address| (*address, source(*address))).collect();
     keyed.sort_by(|(a, source_a), (b, source_b)| {
@@ -84,12 +89,16 @@ pub fn addresses(addresses: &mut [IpAddr], source: impl Fn(IpAddr) -> Option<IpA
         // Rule 6: prefer the higher precedence. Rule 8: prefer the smaller scope.
         let precedence = policy(*b).0.cmp(&policy(*a).0);
         let reach = scope(*a).cmp(&scope(*b));
-        // Rule 9: prefer the longer prefix in common with the address it is reached from.
+        // Rule 9: prefer the longer prefix in common with the address it is reached from. An
+        // IPv4 address of the one form and of the other is one family, which rules 1 to 8 put
+        // apart from IPv6 by its precedence: so the rule compares within a family alone, and
+        // the order is one throughout.
+        let native = |address: &IpAddr| matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none());
         let shared = |destination: &IpAddr, source: &Option<IpAddr>| match (destination, source) {
             (IpAddr::V6(_), Some(source @ IpAddr::V6(_))) => common(bits(*destination), bits(*source)).min(64),
             _ => 0,
         };
-        let prefix = if a.is_ipv6() && b.is_ipv6() { shared(b, source_b).cmp(&shared(a, source_a)) } else { Ordering::Equal };
+        let prefix = if native(a) && native(b) { shared(b, source_b).cmp(&shared(a, source_a)) } else { Ordering::Equal };
         // Rule 10: otherwise the order stays, which a sort that is stable sees to.
         reachable.then(scopes).then(labels).then(precedence).then(reach).then(prefix)
     });
@@ -189,9 +198,29 @@ mod tests {
             ("fe80::1", 40, 1, 2),
             ("ff02::1", 40, 1, 2),
             ("ff0e::1", 40, 1, 14),
+            ("::ffff:192.0.2.1", 35, 4, 14),
+            ("::ffff:127.0.0.1", 35, 4, 2),
+            ("::ffff:169.254.1.1", 35, 4, 2),
         ] {
             assert_eq!((policy(ip(address)), scope(ip(address))), ((precedence, label), reach), "{address}");
         }
+    }
+
+    #[test]
+    fn ipv4_addresses_in_both_forms_are_put_in_one_order() {
+        // An IPv4 address, and IPv4 addresses in the form of IPv6 whose sources share prefixes
+        // of different lengths with them: no rule tells them apart, and the order of the
+        // server stands.
+        let pairs = [("192.0.2.9", Some("192.0.2.1")), ("::ffff:192.0.2.2", Some("::ffff:192.0.2.1")), ("::ffff:203.0.113.5", Some("::ffff:192.0.2.1"))];
+        assert_eq!(sorted(&pairs), ["192.0.2.9", "::ffff:192.0.2.2", "::ffff:203.0.113.5"]);
+        let mut many: Vec<(String, Option<&str>)> = Vec::new();
+        for index in 0..40u8 {
+            many.push((format!("192.0.{index}.1"), Some("192.0.2.1")));
+            many.push((format!("::ffff:10.{index}.0.1"), Some("::ffff:10.0.0.1")));
+            many.push((format!("::ffff:192.0.2.{index}"), Some("::ffff:192.0.2.200")));
+        }
+        let pairs: Vec<(&str, Option<&str>)> = many.iter().map(|(destination, source)| (destination.as_str(), *source)).collect();
+        assert_eq!(sorted(&pairs), pairs.iter().map(|(destination, _)| ip(destination).to_string()).collect::<Vec<_>>());
     }
 
     fn srv(priority: u16, weight: u16, port: u16) -> Srv {

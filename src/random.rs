@@ -44,6 +44,7 @@ enum Stream {
     Numbers = 0,
     Tables = 1,
     Cookies = 2,
+    Order = 3,
 }
 
 fn generator(seed: [u8; 32], stream: Stream) -> ChaCha20Rng {
@@ -79,9 +80,17 @@ impl Keys {
 pub struct Numbers(ChaCha20Rng);
 
 impl Numbers {
-    /// The numbers that follow from a seed.
+    /// The numbers that follow from a seed: those of the engine, which the identifiers of its
+    /// queries come from.
     pub fn new(seed: [u8; 32]) -> Numbers {
         Numbers(generator(seed, Stream::Numbers))
+    }
+
+    /// The numbers of the order a resolver gives records in, which follow from its seed apart
+    /// from those of the engine: the order a program sees tells nothing of the identifiers of
+    /// the queries.
+    pub fn order(seed: [u8; 32]) -> Numbers {
+        Numbers(generator(seed, Stream::Order))
     }
 
     /// The next 16 bits.
@@ -136,6 +145,9 @@ mod tests {
         assert_eq!(drawn, (0..16).map(|_| same.next_u64()).collect::<Vec<_>>());
         assert_ne!(drawn, (0..16).map(|_| other.next_u64()).collect::<Vec<_>>());
         assert_eq!(numbers.next_u16(), same.next_u16());
+        // The order of records is drawn apart from the numbers of the engine.
+        let mut order = Numbers::order([7; 32]);
+        assert_ne!(drawn, (0..16).map(|_| order.next_u64()).collect::<Vec<_>>());
     }
 
     #[test]
