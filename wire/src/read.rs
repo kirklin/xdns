@@ -1,7 +1,11 @@
 //! Reading the bytes of a message.
 
 use crate::name::{MAX_LABEL, MAX_NAME};
-use crate::{Error, Name, Result};
+use crate::{Error, HEADER_LEN, Name, Result};
+
+/// The most compression pointers a name is read through: a name of 255 bytes has at most 127
+/// labels, and a writer puts no more than one pointer behind each.
+const MAX_POINTERS: usize = 127;
 
 /// A place in a message, and where what is read there ends. The whole message stays in reach,
 /// for the names that point back into it.
@@ -74,14 +78,14 @@ impl<'a> Reader<'a> {
 
     /// The name that starts here, which may go on at an earlier place of the message.
     ///
-    /// A pointer leads only to a place before itself, so a name is read in a bounded number
-    /// of steps: every pointer moves strictly back, and the labels between pointers add to a
-    /// name that may not pass 255 bytes.
+    /// A pointer leads only to a place before itself and behind the header, and a name is
+    /// read through no more pointers than a name has labels: so a name is read in a few
+    /// steps, however the pointers of a message are laid out.
     pub fn name(&mut self) -> Result<Name> {
         let mut wire = Vec::with_capacity(64);
         // Until the first pointer the name lies in what this reader may read; behind a
         // pointer it lies anywhere before that pointer.
-        let (mut at, mut end, mut followed) = (self.at, self.end, false);
+        let (mut at, mut end, mut followed, mut pointers) = (self.at, self.end, false, 0);
         loop {
             let len = *self.message[..end].get(at).ok_or(Error::Short)?;
             match len & 0xc0 {
@@ -101,7 +105,8 @@ impl<'a> Reader<'a> {
                 0xc0 => {
                     let low = *self.message[..end].get(at + 1).ok_or(Error::Short)?;
                     let target = usize::from(len & 0x3f) << 8 | usize::from(low);
-                    if target >= at {
+                    pointers += 1;
+                    if target >= at || target < HEADER_LEN || pointers > MAX_POINTERS {
                         return Err(Error::Pointer);
                     }
                     if !followed {
@@ -158,19 +163,30 @@ mod tests {
         assert_eq!(read(92), (Name::root(), 93));
     }
 
+    /// The bytes behind a header of twelve zeros.
+    fn behind_header(bytes: &[u8]) -> Vec<u8> {
+        [&[0u8; HEADER_LEN][..], bytes].concat()
+    }
+
+    /// The name at a place of a message.
+    fn name_at(message: &[u8], at: usize) -> Result<Name> {
+        let mut reader = Reader::new(message);
+        reader.take(at).unwrap();
+        reader.name()
+    }
+
     #[test]
     fn a_pointer_leads_back_only() {
-        let at = |message: &[u8], at: usize| {
-            let mut reader = Reader::new(message);
-            reader.take(at).unwrap();
-            reader.name()
-        };
+        let at = |bytes: &[u8], at: usize| name_at(&behind_header(bytes), HEADER_LEN + at);
         // At itself and forwards.
-        assert_eq!(at(b"\xc0\x00", 0), Err(Error::Pointer));
-        assert_eq!(at(b"\xc0\x02\x00", 0), Err(Error::Pointer));
+        assert_eq!(at(b"\xc0\x0c", 0), Err(Error::Pointer));
+        assert_eq!(at(b"\xc0\x0e\x00", 0), Err(Error::Pointer));
+        // Into the header, which holds no name.
+        assert_eq!(at(b"\xc0\x0b", 0), Err(Error::Pointer));
+        assert_eq!(at(b"\x01a\xc0\x00", 0), Err(Error::Pointer));
         // Round in a ring through a label: what a pointer leads to ends before the pointer.
-        assert_eq!(at(b"\x01a\xc0\x00", 0), Err(Error::Short));
-        assert_eq!(at(b"\x01a\xc0\x00", 2), Err(Error::Short));
+        assert_eq!(at(b"\x01a\xc0\x0c", 0), Err(Error::Short));
+        assert_eq!(at(b"\x01a\xc0\x0c", 2), Err(Error::Short));
         // Half a pointer, a label cut short, a label of a kind that is not in use.
         assert_eq!(at(b"\xc0", 0), Err(Error::Short));
         assert_eq!(at(b"\x05ab", 0), Err(Error::Short));
@@ -180,10 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_read_through_no_more_pointers_than_a_name_has_labels() {
+        // The root, and behind it a chain of pointers, each to the one before.
+        let mut message = behind_header(b"\x00");
+        for _ in 0..200 {
+            let before = message.len() - if message.len() == HEADER_LEN + 1 { 1 } else { 2 };
+            message.extend_from_slice(&(0xc000 | before as u16).to_be_bytes());
+        }
+        let chain = |pointers: usize| name_at(&message, HEADER_LEN + 1 + 2 * (pointers - 1));
+        assert_eq!(chain(MAX_POINTERS), Ok(Name::root()));
+        assert_eq!(chain(MAX_POINTERS + 1), Err(Error::Pointer));
+        assert_eq!(chain(200), Err(Error::Pointer));
+    }
+
+    #[test]
     fn a_name_stays_within_its_part_until_it_points_back() {
-        let message = b"\x03com\x00\x03www\xc0\x00\x03xyz";
-        let mut reader = Reader::new(message);
-        reader.take(5).unwrap();
+        let message = behind_header(b"\x03com\x00\x03www\xc0\x0c\x03xyz");
+        let mut reader = Reader::new(&message);
+        reader.take(HEADER_LEN + 5).unwrap();
         // Five bytes hold the label and half of the pointer.
         let mut short = reader.clone().part(5).unwrap();
         assert_eq!(short.name(), Err(Error::Short));
@@ -195,8 +225,8 @@ mod tests {
     #[test]
     fn pointers_do_not_make_a_name_longer_than_names_are() {
         // 62 bytes of label at each of five places, each pointing to the one before.
-        let starts = [0u16, 63, 127, 191, 255];
-        let mut message = Vec::new();
+        let starts = [12u16, 75, 139, 203, 267];
+        let mut message = vec![0u8; HEADER_LEN];
         for (index, start) in starts.iter().enumerate() {
             assert_eq!(message.len(), usize::from(*start));
             message.push(61);

@@ -126,6 +126,11 @@ impl Data {
 
     /// Reads the data of a record. `data` reads the data alone and reaches the whole message
     /// for the names that point back into it.
+    ///
+    /// No data at all is what an update puts in a record of the class NONE or ANY to say that
+    /// a set exists or not, or is to be deleted (RFC 2136, section 2.4 and 2.5): it is kept as
+    /// it is there. In any other record, data of a type this library reads has to be what the
+    /// type lays down.
     pub(crate) fn read(kind: Type, class: Class, mut data: Reader<'_>) -> Result<Data> {
         // The types of RFC 1035 mean the same in every class; the others are laid down for
         // the Internet class.
@@ -134,7 +139,7 @@ impl Data {
             Type::A | Type::AAAA | Type::SRV | Type::SVCB | Type::HTTPS => class == Class::IN,
             _ => false,
         };
-        if !known || data.is_empty() {
+        if !known || (data.is_empty() && matches!(class, Class::NONE | Class::ANY)) {
             return Ok(Data::Unknown { kind, data: data.rest().to_vec() });
         }
         let read = match kind {
@@ -145,11 +150,15 @@ impl Data {
             Type::PTR => Data::Ptr(data.name()?),
             Type::SOA => Data::Soa(Soa { primary: data.name()?, mailbox: data.name()?, serial: data.u32()?, refresh: data.u32()?, retry: data.u32()?, expire: data.u32()?, minimum: data.u32()? }),
             Type::MX => Data::Mx(Mx { preference: data.u16()?, exchange: data.name()? }),
+            // One string at least (RFC 1035, section 3.3.14).
             Type::TXT => {
                 let mut strings = Vec::new();
                 while !data.is_empty() {
                     let len = usize::from(data.u8()?);
                     strings.push(data.take(len)?.to_vec());
+                }
+                if strings.is_empty() {
+                    return Err(Error::Data);
                 }
                 Data::Txt(Txt(strings))
             }
@@ -333,14 +342,21 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// The data, read as a record of a message has it: behind the header, which the names of
+    /// the message do not point into.
     fn read(kind: Type, class: Class, data: &[u8]) -> Result<Data> {
-        Data::read(kind, class, Reader::new(data))
+        let message = [&[0u8; crate::HEADER_LEN][..], data].concat();
+        let mut reader = Reader::new(&message);
+        reader.take(crate::HEADER_LEN).unwrap();
+        Data::read(kind, class, reader.part(data.len()).unwrap())
     }
 
+    /// The data, written as a record of a message has it: behind the header.
     fn written(data: &Data) -> Vec<u8> {
         let mut writer = Writer::new();
+        writer.bytes(&[0; crate::HEADER_LEN]);
         data.write(&mut writer).unwrap();
-        writer.finish()
+        writer.finish().split_off(crate::HEADER_LEN)
     }
 
     #[test]
@@ -353,14 +369,14 @@ mod tests {
             (Data::Ptr(name("host.example")), b"\x04host\x07example\x00", "host.example."),
             (
                 Data::Soa(Soa { primary: name("ns.example"), mailbox: name("admin.example"), serial: 2026112801, refresh: 7200, retry: 3600, expire: 1209600, minimum: 300 }),
-                b"\x02ns\x07example\x00\x05admin\xc0\x03\x78\xc4\x07\x21\x00\x00\x1c\x20\x00\x00\x0e\x10\x00\x12\x75\x00\x00\x00\x01\x2c",
+                b"\x02ns\x07example\x00\x05admin\xc0\x0f\x78\xc4\x07\x21\x00\x00\x1c\x20\x00\x00\x0e\x10\x00\x12\x75\x00\x00\x00\x01\x2c",
                 "ns.example. admin.example. 2026112801 7200 3600 1209600 300",
             ),
             (Data::Mx(Mx { preference: 10, exchange: name("mail.example") }), b"\x00\x0a\x04mail\x07example\x00", "10 mail.example."),
             (Data::Txt(Txt(vec![b"v=spf1 -all".to_vec(), b"a\"b\\\x07".to_vec()])), b"\x0bv=spf1 -all\x05a\"b\\\x07", r#""v=spf1 -all" "a\"b\\\007""#),
             (Data::Srv(Srv { priority: 1, weight: 2, port: 443, target: name("host.example") }), b"\x00\x01\x00\x02\x01\xbb\x04host\x07example\x00", "1 2 443 host.example."),
             (Data::Unknown { kind: Type(65280), data: vec![0xde, 0xad] }, b"\xde\xad", r"\# 2 dead"),
-            (Data::Unknown { kind: Type::A, data: Vec::new() }, b"", r"\# 0"),
+            (Data::Unknown { kind: Type(65280), data: Vec::new() }, b"", r"\# 0"),
         ];
         for (data, bytes, text) in cases {
             assert_eq!(written(&data), bytes, "{data:?}");
@@ -378,6 +394,20 @@ mod tests {
         assert_eq!(read(Type::TXT, Class::IN, b"\x05abc"), Err(Error::Short));
         assert_eq!(read(Type::SRV, Class::IN, b"\x00\x01\x00\x02"), Err(Error::Short));
         assert_eq!(read(Type::SOA, Class::IN, b"\x00\x00\x00\x00\x00\x01"), Err(Error::Short));
+    }
+
+    #[test]
+    fn no_data_is_what_an_update_says_and_nothing_else() {
+        // That a set exists or is to be deleted, and that it does not exist.
+        for class in [Class::ANY, Class::NONE] {
+            assert_eq!(read(Type::A, class, b""), Ok(Data::Unknown { kind: Type::A, data: Vec::new() }), "{class}");
+            assert_eq!(read(Type::TXT, class, b""), Ok(Data::Unknown { kind: Type::TXT, data: Vec::new() }), "{class}");
+        }
+        // In a record of the Internet, a type that has data has some.
+        assert_eq!(read(Type::A, Class::IN, b""), Err(Error::Short));
+        assert_eq!(read(Type::CNAME, Class::IN, b""), Err(Error::Short));
+        assert_eq!(read(Type::TXT, Class::IN, b""), Err(Error::Data));
+        assert_eq!(read(Type(65280), Class::IN, b""), Ok(Data::Unknown { kind: Type(65280), data: Vec::new() }));
     }
 
     #[test]

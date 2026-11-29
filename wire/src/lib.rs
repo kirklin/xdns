@@ -45,7 +45,8 @@ pub enum Error {
     Label,
     /// A name is longer than 255 bytes.
     NameTooLong,
-    /// A compression pointer points at itself or forwards.
+    /// A compression pointer points at itself, forwards or into the header, or a name is read
+    /// through more pointers than a name has labels.
     Pointer,
     /// The data of a record is not what its type lays down.
     Data,
@@ -60,6 +61,8 @@ pub enum Error {
     /// A response code above 15 in a message without an OPT record, which carries its upper
     /// bits.
     Rcode,
+    /// An operation code above 15, which the four bits of the header cannot carry.
+    Opcode,
 }
 
 impl fmt::Display for Error {
@@ -69,12 +72,13 @@ impl fmt::Display for Error {
             Error::Trailing => "bytes follow the last record of the message",
             Error::Label => "a label is empty, too long or of an unknown kind",
             Error::NameTooLong => "a name is longer than 255 bytes",
-            Error::Pointer => "a compression pointer does not point backwards",
+            Error::Pointer => "a compression pointer points where no name is",
             Error::Data => "the data of a record is malformed",
             Error::Edns => "the OPT record is malformed",
             Error::Text => "the text is no name",
             Error::TooLong => "the message is too long",
             Error::Rcode => "the response code needs an OPT record",
+            Error::Opcode => "the operation code does not fit into the header",
         })
     }
 }

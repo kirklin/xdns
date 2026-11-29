@@ -226,6 +226,9 @@ impl Message {
         if upper != 0 && self.edns.is_none() {
             return Err(Error::Rcode);
         }
+        if self.opcode.0 > 0xf {
+            return Err(Error::Opcode);
+        }
         let mut writer = Writer::new();
         writer.bytes(&[0; HEADER_LEN]);
         for question in &self.questions {
@@ -272,7 +275,7 @@ impl Message {
         }
 
         let flags = u16::from(self.response) << 15
-            | u16::from(self.opcode.0 & 0xf) << 11
+            | u16::from(self.opcode.0) << 11
             | u16::from(self.authoritative) << 10
             | u16::from(self.truncated || truncated) << 9
             | u16::from(self.recursion_desired) << 8
@@ -362,6 +365,15 @@ mod tests {
         assert_eq!(Message::parse(&bytes).unwrap().rcode, Rcode::BADCOOKIE);
         response.rcode = Rcode(0x1000);
         assert_eq!(response.encode(), Err(Error::Rcode));
+    }
+
+    #[test]
+    fn an_operation_is_one_the_header_has_room_for() {
+        let mut message = Message::query(Question::new(Name::root(), Type::NS));
+        message.opcode = Opcode(15);
+        assert_eq!(Message::parse(&message.encode().unwrap()).unwrap().opcode, Opcode(15));
+        message.opcode = Opcode(16);
+        assert_eq!((message.encode(), message.encode_within(512), message.encode_padded(128)), (Err(Error::Opcode), Err(Error::Opcode), Err(Error::Opcode)));
     }
 
     #[test]
