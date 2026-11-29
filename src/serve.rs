@@ -322,8 +322,10 @@ impl Server {
                 while let Some(response) = outbox.front() {
                     match stream.poll_write(cx, &response[written..]) {
                         Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                        // Once what moves has stopped moving, the loop goes round once more to
+                        // start the time the connection is kept.
                         Poll::Ready(Ok(more)) => {
-                            (written, unflushed, moved) = (written + more, true, true);
+                            (written, unflushed, moved, progressed) = (written + more, true, true, true);
                             if written == response.len() {
                                 outbox.pop_front();
                                 written = 0;
@@ -932,6 +934,59 @@ mod tests {
             }
             Poll::Pending
         }
+    }
+
+    /// A connection on which the peer asks one question and then nothing, and which has no room
+    /// for what is written until a moment after the first write.
+    #[cfg(feature = "async-io")]
+    struct Once {
+        query: Option<Vec<u8>>,
+        room: Arc<std::sync::atomic::AtomicBool>,
+        asked: bool,
+    }
+
+    #[cfg(feature = "async-io")]
+    impl Stream for Once {
+        fn poll_read(&mut self, _: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+            let Some(query) = self.query.take() else { return Poll::Pending };
+            buffer[..query.len()].copy_from_slice(&query);
+            Poll::Ready(Ok(query.len()))
+        }
+
+        fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            use std::sync::atomic::Ordering;
+            if self.room.load(Ordering::SeqCst) {
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            if !std::mem::replace(&mut self.asked, true) {
+                let (room, waker) = (self.room.clone(), cx.waker().clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(10));
+                    room.store(true, Ordering::SeqCst);
+                    waker.wake();
+                });
+            }
+            Poll::Pending
+        }
+
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(feature = "async-io")]
+    #[test]
+    fn a_connection_is_ended_when_idle_after_its_last_response_went_out_late() {
+        let message = query(None).encode().unwrap();
+        let framed = [&(message.len() as u16).to_be_bytes()[..], &message].concat();
+        let served = addressing().idle(Duration::from_millis(50)).serve_stream(Box::new(Once { query: Some(framed), room: Default::default(), asked: false }), peer(), Via::Tcp, Arc::new(crate::io::AsyncIo));
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(async_io::block_on(served).is_ok()).unwrap());
+        assert_eq!(ended.recv_timeout(Duration::from_secs(2)), Ok(true));
     }
 
     #[cfg(feature = "async-io")]
