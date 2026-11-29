@@ -88,12 +88,18 @@ impl TlsStream {
     /// Goes through the handshake. Ready when both sides are set up.
     pub fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tls.is_handshaking() {
-            if let Poll::Ready(Err(error)) = self.poll_send(cx) {
+            let sent = self.poll_send(cx);
+            if let Poll::Ready(Err(error)) = sent {
                 return Poll::Ready(Err(error));
             }
             if !self.tls.wants_read() {
-                // Everything the peer had to send is read: what is left is to send.
-                return self.poll_send(cx);
+                // rustls reads nothing more while it has something to send: the handshake goes
+                // on once that is out. With nothing to send and nothing to read, the peer has
+                // ended the connection in the middle of the handshake.
+                return match sent {
+                    Poll::Pending => Poll::Pending,
+                    _ => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                };
             }
             match self.poll_receive(cx) {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
@@ -191,6 +197,111 @@ impl Stream for TlsStream {
         match self.poll_send(cx) {
             Poll::Ready(Ok(())) => self.io.poll_close(cx),
             other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::task::Waker;
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use super::*;
+    use crate::sync::{block_on, lock};
+
+    /// How many bytes one direction of the connection holds: far fewer than a handshake sends,
+    /// so that writing waits again and again for the other side to read.
+    const ROOM: usize = 37;
+
+    /// One direction of a connection inside the program.
+    #[derive(Default)]
+    struct Pipe {
+        bytes: VecDeque<u8>,
+        reader: Option<Waker>,
+        writer: Option<Waker>,
+    }
+
+    /// One end of a connection inside the program, used from a thread of its own. Each write
+    /// waits once before it goes through, as on a connection whose buffer the other side
+    /// empties the moment after it was full.
+    struct End {
+        incoming: Arc<Mutex<Pipe>>,
+        outgoing: Arc<Mutex<Pipe>>,
+        waited: bool,
+    }
+
+    impl Stream for End {
+        fn poll_read(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+            let mut pipe = lock(&self.incoming);
+            if pipe.bytes.is_empty() {
+                pipe.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let len = pipe.bytes.len().min(buffer.len());
+            for (slot, byte) in buffer.iter_mut().zip(pipe.bytes.drain(..len)) {
+                *slot = byte;
+            }
+            if let Some(writer) = pipe.writer.take() {
+                writer.wake();
+            }
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            self.waited = !self.waited;
+            if self.waited {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let mut pipe = lock(&self.outgoing);
+            let room = ROOM - pipe.bytes.len();
+            if room == 0 {
+                pipe.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let len = room.min(bytes.len());
+            pipe.bytes.extend(&bytes[..len]);
+            if let Some(reader) = pipe.reader.take() {
+                reader.wake();
+            }
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn the_handshake_is_through_when_it_says_it_is() {
+        let made = rcgen::generate_simple_self_signed(vec!["dns.example".to_owned()]).unwrap();
+        let (certificate, key) = (made.cert.der().clone(), PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![certificate.clone()], PrivateKeyDer::Pkcs8(key)).unwrap();
+        server.alpn_protocols = vec![b"dot".to_vec()];
+        // Past the handshake the server would send tickets, which nobody reads here.
+        server.send_tls13_tickets = 0;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client = Arc::new(ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth());
+        let server = Arc::new(server);
+        for _ in 0..200 {
+            let (one, other) = (Arc::new(Mutex::new(Pipe::default())), Arc::new(Mutex::new(Pipe::default())));
+            let mut serving = TlsStream::server(Box::new(End { incoming: one.clone(), outgoing: other.clone(), waited: false }), server.clone()).unwrap();
+            let mut asking = TlsStream::client(Box::new(End { incoming: other, outgoing: one, waited: false }), client.clone(), "dns.example", b"dot").unwrap();
+            let thread = std::thread::spawn(move || block_on(std::future::poll_fn(|cx| serving.poll_handshake(cx))).unwrap());
+            block_on(std::future::poll_fn(|cx| asking.poll_handshake(cx))).unwrap();
+            // Through, the two sides have agreed on the protocol.
+            assert!(!asking.tls.is_handshaking());
+            assert_eq!(asking.alpn(), Some(&b"dot"[..]));
+            thread.join().unwrap();
         }
     }
 }

@@ -59,6 +59,36 @@ impl Spawner {
         spawned.waker = Some(waker.clone());
         std::mem::take(&mut spawned.tasks)
     }
+
+    /// Makes a connection in a task of its own, which goes on whether anyone still waits for
+    /// it or not, and gives what everyone who asks on the connection waits for.
+    #[cfg(any(feature = "doh", feature = "doq"))]
+    pub fn connecting<T: Clone + Send + Sync + 'static>(&self, connect: BoxFuture<Result<T, io::ErrorKind>>) -> Connecting<T> {
+        use futures_util::FutureExt;
+        let (sender, receiver) = crate::sync::oneshot();
+        self.spawn(Box::pin(async move { sender.send(connect.await) }));
+        // Without the driver, nothing makes the connection.
+        let waiting: BoxFuture<Result<T, io::ErrorKind>> = Box::pin(async move { receiver.await.unwrap_or(Err(io::ErrorKind::ConnectionAborted)) });
+        waiting.shared()
+    }
+}
+
+/// A connection that is coming about or there, for everyone who asks on it.
+#[cfg(any(feature = "doh", feature = "doq"))]
+type Connecting<T> = futures_util::future::Shared<BoxFuture<Result<T, io::ErrorKind>>>;
+
+/// The limit of how many queries are under way to a server at a time, `places` for a server
+/// that has none yet. The limits of servers that nobody asks at the moment are let go of on
+/// the way, so that the servers of earlier configurations leave nothing behind.
+#[cfg(any(feature = "doh", feature = "doq"))]
+fn limit_of(limits: &Mutex<HashMap<Route, Arc<crate::sync::Limit>>>, route: &Route, places: usize) -> Arc<crate::sync::Limit> {
+    let mut limits = lock(limits);
+    if let Some(limit) = limits.get(route) {
+        return limit.clone();
+    }
+    // A limit that the table alone holds has nobody under it and nobody waiting for it.
+    limits.retain(|_, limit| Arc::strong_count(limit) > 1);
+    limits.entry(route.clone()).or_insert_with(|| crate::sync::Limit::new(places)).clone()
 }
 
 /// What comes back for a message.
@@ -122,8 +152,8 @@ fn failed(error: io::Error) -> Error {
 }
 
 /// Waits for `future` no longer than `limit`.
-async fn within<T>(runtime: &dyn Runtime, limit: Duration, future: BoxFuture<io::Result<T>>) -> io::Result<T> {
-    let (mut future, mut sleep) = (future, runtime.sleep(limit));
+pub(crate) async fn within<T>(runtime: &dyn Runtime, limit: Duration, future: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let (mut future, mut sleep) = (std::pin::pin!(future), runtime.sleep(limit));
     std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
         std::task::Poll::Pending => sleep.as_mut().poll(cx).map(|()| Err(io::ErrorKind::TimedOut.into())),
         ready => ready,
@@ -257,5 +287,55 @@ impl Transports {
             let _ = alpn;
             Err(io::Error::new(io::ErrorKind::Unsupported, format!("the library was built without {:?}", route.transport)))
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "doh", feature = "doq")))]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::sync::{block_on, oneshot};
+
+    #[test]
+    fn a_connection_comes_about_when_nobody_waits_for_it_any_more() {
+        let spawner = Spawner::default();
+        let (made, connected) = oneshot::<u32>();
+        let finished = Arc::new(Mutex::new(false));
+        let seen = finished.clone();
+        let connecting = spawner.connecting(Box::pin(async move {
+            let made = connected.await.ok_or(io::ErrorKind::ConnectionAborted);
+            *lock(&seen) = true;
+            made
+        }));
+        // Whoever asked gives up while the connection is coming about.
+        let noop = Waker::noop();
+        let mut waiting = Box::pin(connecting.clone());
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
+        drop(waiting);
+        // What drives the resolver runs the task to its end, and the connection is there for
+        // whoever asks next.
+        let mut tasks = spawner.take(noop);
+        made.send(7);
+        for task in &mut tasks {
+            assert_eq!(task.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(()));
+        }
+        assert!(*lock(&finished));
+        assert_eq!(block_on(connecting), Ok(7));
+    }
+
+    #[test]
+    fn the_limits_of_servers_nobody_asks_are_let_go_of() {
+        let limits = Mutex::new(HashMap::new());
+        let route = |port: u16| Route { address: SocketAddr::from(([192, 0, 2, 1], port)), transport: Transport::Https, name: None, link: None };
+        let held = block_on(limit_of(&limits, &route(1), 2).take());
+        drop(limit_of(&limits, &route(2), 2));
+        assert!(Arc::ptr_eq(&limit_of(&limits, &route(1), 2), &limit_of(&limits, &route(1), 2)));
+        // A third server: the second, which nobody asks, is let go of, the first is held.
+        limit_of(&limits, &route(3), 2);
+        let mut kept: Vec<u16> = lock(&limits).keys().map(|route: &Route| route.address.port()).collect();
+        kept.sort();
+        assert_eq!(kept, [1, 3]);
+        drop(held);
     }
 }

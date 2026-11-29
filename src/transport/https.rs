@@ -8,15 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use futures_util::FutureExt;
-use futures_util::future::Shared;
 use h2::client::SendRequest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::http::{MEDIA_TYPE, age, aged, uri};
-use super::{Route, Transports};
+use super::{Connecting, Route, Transports, limit_of};
 use crate::io::Stream;
-use crate::sync::{BoxFuture, Limit, lock};
+use crate::sync::{Limit, lock};
 use crate::wire::MAX_MESSAGE;
 
 /// A stream of this library as h2 reads and writes it.
@@ -51,9 +49,6 @@ pub(crate) fn broken(error: h2::Error) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, error)
 }
 
-/// A connection that is coming about or there, for everyone who asks on it.
-type Connecting = Shared<BoxFuture<Result<SendRequest<Bytes>, io::ErrorKind>>>;
-
 /// How many queries are under way to a server over HTTP/2 at a time. A server that guards
 /// against floods ends a connection on which many streams are opened before any is answered:
 /// thirty-two at a time is well within what the servers in use take.
@@ -62,15 +57,16 @@ const AT_A_TIME: usize = 32;
 /// The connections to the servers that are asked over HTTP/2.
 #[derive(Default)]
 pub(crate) struct Pool {
-    connections: Mutex<HashMap<Route, Connecting>>,
+    connections: Mutex<HashMap<Route, Connecting<SendRequest<Bytes>>>>,
     /// How many queries are under way to each server.
     limits: Mutex<HashMap<Route, Arc<Limit>>>,
 }
 
 impl Pool {
-    /// Lets go of every connection.
+    /// Lets go of every connection, and of the limits of the servers nobody asks.
     pub fn reset(&self) {
         lock(&self.connections).clear();
+        lock(&self.limits).retain(|_, limit| Arc::strong_count(limit) > 1);
     }
 }
 
@@ -87,8 +83,7 @@ impl Transports {
         let uri = uri(&route, path)?;
         let message = Bytes::from(message);
         // So many queries are under way to a server at a time; the others wait their turn.
-        let limit = lock(&self.https.limits).entry(route.clone()).or_insert_with(|| Limit::new(AT_A_TIME)).clone();
-        let _place = limit.take().await;
+        let _place = limit_of(&self.https.limits, &route, AT_A_TIME).take().await;
         // A connection that was there may have been ended by the server: the query is asked
         // once more on a new one.
         let mut answered = self.ask_https(&route, &uri, message.clone()).await;
@@ -150,14 +145,14 @@ impl Transports {
     }
 
     /// The connection to a server, and whether it was there already.
-    fn https_connection(&self, route: &Route) -> io::Result<(Connecting, bool)> {
+    fn https_connection(&self, route: &Route) -> io::Result<(Connecting<SendRequest<Bytes>>, bool)> {
         let mut connections = lock(&self.https.connections);
         if let Some(connecting) = connections.get(route) {
             return Ok((connecting.clone(), true));
         }
         let connect = self.connect(route, b"h2")?;
         let spawner = self.spawner.clone();
-        let connecting: BoxFuture<Result<SendRequest<Bytes>, io::ErrorKind>> = Box::pin(async move {
+        let connecting = self.spawner.connecting(Box::pin(async move {
             let stream = connect.await.map_err(|error| error.kind())?;
             let (sender, connection) = h2::client::handshake(TokioIo(stream)).await.map_err(|error| broken(error).kind())?;
             // The connection lives for as long as someone can ask on it, and carries itself.
@@ -165,8 +160,7 @@ impl Transports {
                 let _ = connection.await;
             }));
             Ok(sender)
-        });
-        let connecting = connecting.shared();
+        }));
         connections.insert(route.clone(), connecting.clone());
         Ok((connecting, false))
     }

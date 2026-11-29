@@ -14,12 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use futures_util::FutureExt;
-use futures_util::future::Shared;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncTimer, AsyncUdpSocket, UdpPoller};
 
-use super::{CONNECT, Route, Spawner, Transports, within};
+use super::{CONNECT, Connecting, Route, Spawner, Transports, limit_of, within};
 use crate::io::{Datagram, Runtime};
 use crate::sync::{BoxFuture, Limit, lock};
 use crate::wire::MAX_MESSAGE;
@@ -120,9 +118,6 @@ impl UdpPoller for Writable {
     }
 }
 
-/// A connection that is coming about or there, for everyone who asks on it.
-type Connecting<T> = Shared<BoxFuture<Result<T, io::ErrorKind>>>;
-
 /// The sender of requests of an HTTP/3 connection.
 #[cfg(feature = "doh3")]
 type Http3 = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
@@ -131,10 +126,13 @@ type Http3 = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
 pub(crate) struct Pool {
     bridge: Arc<Bridge>,
     quic: Mutex<HashMap<Route, Connecting<quinn::Connection>>>,
-    /// How many queries are under way to each server over QUIC.
+    /// How many queries are under way to each server over QUIC, and over HTTP/3, each on its
+    /// streams of a connection.
     limits: Mutex<HashMap<Route, Arc<Limit>>>,
     #[cfg(feature = "doh3")]
     http3: Mutex<HashMap<Route, Connecting<Http3>>>,
+    #[cfg(feature = "doh3")]
+    http3_limits: Mutex<HashMap<Route, Arc<Limit>>>,
 }
 
 impl Pool {
@@ -145,18 +143,24 @@ impl Pool {
             limits: Mutex::new(HashMap::new()),
             #[cfg(feature = "doh3")]
             http3: Mutex::new(HashMap::new()),
+            #[cfg(feature = "doh3")]
+            http3_limits: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Lets go of every connection.
+    /// Lets go of every connection, and of the limits of the servers nobody asks.
     pub fn reset(&self) {
         for (_, connecting) in lock(&self.quic).drain() {
             if let Some(Ok(connection)) = connecting.peek() {
                 connection.close(0u32.into(), b"");
             }
         }
+        lock(&self.limits).retain(|_, limit| Arc::strong_count(limit) > 1);
         #[cfg(feature = "doh3")]
-        lock(&self.http3).clear();
+        {
+            lock(&self.http3).clear();
+            lock(&self.http3_limits).retain(|_, limit| Arc::strong_count(limit) > 1);
+        }
     }
 }
 
@@ -196,8 +200,7 @@ impl Transports {
         framed.extend_from_slice(&(message.len() as u16).to_be_bytes());
         framed.extend_from_slice(&message);
         // So many queries are under way to a server at a time; the others wait their turn.
-        let limit = lock(&self.quic.limits).entry(route.clone()).or_insert_with(|| Limit::new(AT_A_TIME)).clone();
-        let _place = limit.take().await;
+        let _place = limit_of(&self.quic.limits, &route, AT_A_TIME).take().await;
         // A connection that was there may have been ended for being idle: the query is asked
         // once more on a new one.
         let mut answered = self.ask_quic(&route, &framed).await;
@@ -222,8 +225,7 @@ impl Transports {
                 Some(connecting) => (connecting.clone(), true),
                 None => {
                     let connect = self.quic_connect(route, b"doq").map_err(|error| (error, false))?;
-                    let connecting: BoxFuture<Result<quinn::Connection, io::ErrorKind>> = Box::pin(async move { connect.await.map_err(|error| error.kind()) });
-                    let connecting = connecting.shared();
+                    let connecting = self.spawner.connecting(Box::pin(async move { connect.await.map_err(|error| error.kind()) }));
                     connections.insert(route.clone(), connecting.clone());
                     (connecting, false)
                 }
@@ -254,6 +256,8 @@ impl Transports {
         message[..2].fill(0);
         let uri = super::http::uri(&route, path)?;
         let message = bytes::Bytes::from(message);
+        // Each request is a stream of the connection, as each query over QUIC is.
+        let _place = limit_of(&self.quic.http3_limits, &route, AT_A_TIME).take().await;
         let mut answered = self.ask_http3(&route, &uri, message.clone()).await;
         if let Err((_, true)) = answered {
             answered = self.ask_http3(&route, &uri, message).await;
@@ -278,7 +282,7 @@ impl Transports {
                 None => {
                     let connect = self.quic_connect(route, b"h3").map_err(|error| (error, false))?;
                     let spawner = self.spawner.clone();
-                    let connecting: BoxFuture<Result<Http3, io::ErrorKind>> = Box::pin(async move {
+                    let connecting = self.spawner.connecting(Box::pin(async move {
                         let connection = connect.await.map_err(|error| error.kind())?;
                         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection)).await.map_err(|_| io::ErrorKind::ConnectionAborted)?;
                         // The connection carries itself until it is closed.
@@ -286,8 +290,7 @@ impl Transports {
                             std::future::poll_fn(|cx| driver.poll_close(cx)).await;
                         }));
                         Ok(sender)
-                    });
-                    let connecting = connecting.shared();
+                    }));
                     connections.insert(route.clone(), connecting.clone());
                     (connecting, false)
                 }

@@ -84,49 +84,130 @@ impl<T> Future for Receiver<T> {
     }
 }
 
-/// Lets a number of holders through at a time; whoever comes beyond that waits for one of them
-/// to be done.
+/// Lets a number of holders through at a time; whoever comes beyond that waits in line for one
+/// of them to be done.
 #[cfg(any(feature = "doh", feature = "doq"))]
 pub(crate) struct Limit {
-    state: Mutex<(usize, Vec<Waker>)>,
+    state: Mutex<Line>,
 }
 
-/// One of the places a [`Limit`] has. Dropping it gives the place to whoever waits.
+/// The places of a [`Limit`] that are free, and who waits for one, in the order they came.
+#[cfg(any(feature = "doh", feature = "doq"))]
+struct Line {
+    free: usize,
+    /// What the next one who comes waits under.
+    next: u64,
+    waiting: std::collections::VecDeque<(u64, Waker)>,
+    /// Those who waited and were given a place they have not taken yet.
+    given: Vec<u64>,
+}
+
+/// One of the places a [`Limit`] has. Dropping it gives the place to whoever waits first.
 #[cfg(any(feature = "doh", feature = "doq"))]
 pub(crate) struct Place(Arc<Limit>);
+
+/// The wait for a place of a [`Limit`]. Letting go of it leaves the line, and gives on a
+/// place that was given to it meanwhile.
+#[cfg(any(feature = "doh", feature = "doq"))]
+pub(crate) struct Taking {
+    limit: Arc<Limit>,
+    /// Where it waits in the line, once it does.
+    waits: Option<u64>,
+}
 
 #[cfg(any(feature = "doh", feature = "doq"))]
 impl Limit {
     /// A limit of `places` holders at a time.
     pub fn new(places: usize) -> Arc<Limit> {
-        Arc::new(Limit { state: Mutex::new((places, Vec::new())) })
+        Arc::new(Limit { state: Mutex::new(Line { free: places, next: 0, waiting: std::collections::VecDeque::new(), given: Vec::new() }) })
     }
 
     /// Waits for a place.
-    pub async fn take(self: &Arc<Self>) -> Place {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.state);
-            if state.0 == 0 {
-                state.1.push(cx.waker().clone());
-                return Poll::Pending;
+    pub fn take(self: &Arc<Self>) -> Taking {
+        Taking { limit: self.clone(), waits: None }
+    }
+
+    /// Gives a place that was let go of to whoever waits first, or frees it.
+    fn release(&self) {
+        let waker = {
+            let mut line = lock(&self.state);
+            match line.waiting.pop_front() {
+                Some((waits, waker)) => {
+                    line.given.push(waits);
+                    Some(waker)
+                }
+                None => {
+                    line.free += 1;
+                    None
+                }
             }
-            state.0 -= 1;
-            Poll::Ready(Place(self.clone()))
-        })
-        .await
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(feature = "doh", feature = "doq"))]
+impl Future for Taking {
+    type Output = Place;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Place> {
+        let mut line = lock(&self.limit.state);
+        match self.waits {
+            None if line.free > 0 && line.waiting.is_empty() => {
+                line.free -= 1;
+                drop(line);
+                return Poll::Ready(Place(self.limit.clone()));
+            }
+            None => {
+                let waits = line.next;
+                line.next += 1;
+                line.waiting.push_back((waits, cx.waker().clone()));
+                drop(line);
+                self.waits = Some(waits);
+            }
+            Some(waits) => {
+                if let Some(at) = line.given.iter().position(|given| *given == waits) {
+                    line.given.swap_remove(at);
+                    drop(line);
+                    self.waits = None;
+                    return Poll::Ready(Place(self.limit.clone()));
+                }
+                if let Some((_, waker)) = line.waiting.iter_mut().find(|(other, _)| *other == waits) {
+                    waker.clone_from(cx.waker());
+                }
+            }
+        }
+        Poll::Pending
+    }
+}
+
+#[cfg(any(feature = "doh", feature = "doq"))]
+impl Drop for Taking {
+    fn drop(&mut self) {
+        let Some(waits) = self.waits else { return };
+        let given = {
+            let mut line = lock(&self.limit.state);
+            line.waiting.retain(|(other, _)| *other != waits);
+            match line.given.iter().position(|given| *given == waits) {
+                Some(at) => {
+                    line.given.swap_remove(at);
+                    true
+                }
+                None => false,
+            }
+        };
+        if given {
+            self.limit.release();
+        }
     }
 }
 
 #[cfg(any(feature = "doh", feature = "doq"))]
 impl Drop for Place {
     fn drop(&mut self) {
-        let waiting = {
-            let mut state = lock(&self.0.state);
-            state.0 += 1;
-            std::mem::take(&mut state.1)
-        };
-        // Everyone who waits looks again: one of them gets the place, the others wait on.
-        waiting.into_iter().for_each(Waker::wake);
+        self.0.release();
     }
 }
 
@@ -203,6 +284,32 @@ mod tests {
         // The place of the third is free again, and the second is still held.
         let _fourth = block_on(limit.take());
         drop(second);
+    }
+
+    #[cfg(any(feature = "doh", feature = "doq"))]
+    #[test]
+    fn those_who_wait_for_a_place_get_one_in_the_order_they_came() {
+        let limit = Limit::new(1);
+        let held = block_on(limit.take());
+        let noop = Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        let mut first = Box::pin(limit.take());
+        let mut second = Box::pin(limit.take());
+        let mut third = Box::pin(limit.take());
+        for _ in 0..3 {
+            assert!(first.as_mut().poll(&mut cx).is_pending() && second.as_mut().poll(&mut cx).is_pending() && third.as_mut().poll(&mut cx).is_pending());
+        }
+        // However often they look, each waits once in the line.
+        assert_eq!(lock(&limit.state).waiting.len(), 3);
+        drop(held);
+        assert!(third.as_mut().poll(&mut cx).is_pending() && second.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(place) = first.as_mut().poll(&mut cx) else { panic!("the first who waited without a place") };
+        // One who gives up the wait after the place was given to it gives the place on.
+        drop(place);
+        drop(second);
+        assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(_)));
+        let line = lock(&limit.state);
+        assert_eq!((line.free, line.waiting.len(), line.given.len()), (1, 0, 0));
     }
 
     #[test]

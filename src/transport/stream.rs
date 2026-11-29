@@ -279,9 +279,18 @@ impl Asked {
 impl Drop for Asked {
     fn drop(&mut self) {
         // Once the answer has come, the identifier may belong to another query already.
-        let mut shared = lock(&self.connection.0);
-        if shared.waiting.get(&self.id).is_some_and(|(_, sender)| self.answer.pairs(sender)) {
+        let waker = {
+            let mut shared = lock(&self.connection.0);
+            if !shared.waiting.get(&self.id).is_some_and(|(_, sender)| self.answer.pairs(sender)) {
+                return;
+            }
             shared.waiting.remove(&self.id);
+            // The task of the connection sees whether anything is asked on it any more, and
+            // keeps it for as long as an idle connection is kept where nothing is.
+            shared.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }

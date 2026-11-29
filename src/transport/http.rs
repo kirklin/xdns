@@ -35,9 +35,14 @@ pub(crate) fn aged(bytes: Vec<u8>, age: u32) -> Vec<u8> {
     message.encode().unwrap_or(bytes)
 }
 
-/// The age a response says it has.
+/// The age a response says it has: none where it says nothing that is a number of seconds,
+/// and the most this holds where it says more (RFC 9111, section 1.2.2).
 pub(crate) fn age(headers: &http::HeaderMap) -> u32 {
-    headers.get(http::header::AGE).and_then(|age| age.to_str().ok()).and_then(|age| age.parse().ok()).unwrap_or(0)
+    let Some(age) = headers.get(http::header::AGE).and_then(|age| age.to_str().ok()) else { return 0 };
+    if age.is_empty() || !age.bytes().all(|digit| digit.is_ascii_digit()) {
+        return 0;
+    }
+    age.parse().unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -80,5 +85,10 @@ mod tests {
         assert_eq!(age(&headers), 37);
         headers.insert(http::header::AGE, "soon".parse().unwrap());
         assert_eq!(age(&headers), 0);
+        headers.insert(http::header::AGE, "-5".parse().unwrap());
+        assert_eq!(age(&headers), 0);
+        // An age beyond what the number holds is the oldest there is.
+        headers.insert(http::header::AGE, "99999999999999999999".parse().unwrap());
+        assert_eq!(age(&headers), u32::MAX);
     }
 }
