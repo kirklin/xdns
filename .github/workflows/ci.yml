@@ -30,7 +30,7 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   # The tests that speak over the loopback alone.
-  LOCAL: --lib --test engine --test loopback --test encrypted --test stack --test threaded
+  LOCAL: --lib --test engine --test loopback --test encrypted --test stack --test threaded --test descriptors
 
 jobs:
   test:

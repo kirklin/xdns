@@ -41,11 +41,15 @@ const UDP_MOST: usize = 1232;
 /// The longest response in a datagram to a client that says nothing of what it takes (RFC
 /// 1035, section 4.2.1).
 const UDP_PLAIN: usize = 512;
-/// How many questions are being answered at a time for one socket or one connection; what
-/// comes beyond that waits.
+/// How many questions are being answered at a time for one socket or one connection, together
+/// with the responses that wait to be sent; what comes beyond that waits.
 const AT_A_TIME: usize = 256;
 /// For how long a connection that asks nothing is kept.
 const IDLE: Duration = Duration::from_secs(10);
+/// How many connections are served at a time unless the server is told otherwise.
+const CONNECTIONS: usize = 1024;
+/// For how long a listener is left alone after the host had nothing left for a connection.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// How a query reached the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -163,6 +167,7 @@ impl Handler for Resolver {
 pub struct Server {
     handler: Arc<dyn Handler>,
     idle: Duration,
+    connections: usize,
 }
 
 impl std::fmt::Debug for Server {
@@ -174,13 +179,26 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// A server whose questions `handler` answers.
     pub fn new(handler: impl Handler) -> Server {
-        Server { handler: Arc::new(handler), idle: IDLE }
+        Server { handler: Arc::new(handler), idle: IDLE, connections: CONNECTIONS }
     }
 
     /// The server with another time than ten seconds for which it keeps a connection that
     /// asks nothing. A client that asks is told this time (RFC 7828).
+    ///
+    /// The same time bounds whatever waits for a client: a connection that takes none of the
+    /// responses it was sent for that long is ended, and so is one on which no handshake
+    /// comes about in that time; over HTTP, a request whose body takes that long, or whose
+    /// response is not taken in that time, is ended.
     pub fn idle(mut self, idle: Duration) -> Server {
         self.idle = idle;
+        self
+    }
+
+    /// The server with another number than 1024 of connections it serves at a time, for each
+    /// listener. Those that come beyond that wait with the system until one of the others
+    /// ends.
+    pub fn connections(mut self, connections: usize) -> Server {
+        self.connections = connections.max(1);
         self
     }
 
@@ -214,6 +232,7 @@ impl Server {
     }
 
     /// Answers the queries that come to a UDP socket, many at a time, until the socket fails.
+    /// While the socket takes no responses, no more queries are read.
     pub fn serve_udp(&self, socket: Box<dyn Socket>) -> impl Future<Output = io::Result<()>> + Send + use<> {
         let server = self.clone();
         /// A response and who it goes to.
@@ -235,7 +254,7 @@ impl Server {
                     outbox.extend(answered);
                     progressed = true;
                 }
-                while answering.len() < AT_A_TIME {
+                while answering.len() + outbox.len() < AT_A_TIME {
                     match socket.poll_recv_from(cx, &mut buffer) {
                         Poll::Ready(Ok((len, peer))) => {
                             let answer = server.answer(&buffer[..len], peer, Via::Udp);
@@ -260,20 +279,36 @@ impl Server {
     /// the listener fails. `runtime` gives the timers that end idle connections.
     pub fn serve_tcp(&self, listener: Box<dyn Listener>, runtime: Arc<dyn Runtime>) -> impl Future<Output = io::Result<()>> + Send + use<> {
         let server = self.clone();
-        Server::accept(listener, move |stream, peer| server.serve_stream(stream, peer, Via::Tcp, runtime.clone()))
+        Server::accept(listener, runtime.clone(), self.connections, move |stream, peer| server.serve_stream(stream, peer, Via::Tcp, runtime.clone()))
     }
 
     /// Answers the queries on one connection: each behind two bytes that say how long it is,
     /// any number under way at once, each response sent when it is ready (RFC 7766). Ends
-    /// when the peer ends the connection, or when nothing was asked on it for ten seconds.
+    /// when the peer ends the connection, or when for as long as the server keeps an idle
+    /// connection nothing went over it while the server waited for nothing of its own: the
+    /// peer asked nothing, or took nothing of what it was answered. Ending it, the peer is
+    /// told so, and has as long again to take that.
     pub fn serve_stream(&self, mut stream: Box<dyn Stream>, peer: SocketAddr, via: Via, runtime: Arc<dyn Runtime>) -> impl Future<Output = io::Result<()>> + Send + use<> {
         let server = self.clone();
         let mut answering: FuturesUnordered<BoxFuture<Option<Vec<u8>>>> = FuturesUnordered::new();
         let mut outbox: VecDeque<Vec<u8>> = VecDeque::new();
         let (mut read, mut chunk, mut written, mut unflushed, mut ended) = (Vec::<u8>::new(), vec![0u8; 16 * 1024], 0usize, false, false);
-        let mut idle: Option<BoxFuture<()>> = None;
+        let (mut idle, mut closing): (Option<BoxFuture<()>>, bool) = (None, false);
+        // Whether the bytes that were read hold a whole query.
+        let whole = |read: &[u8]| read.len() >= 2 && read.len() >= 2 + usize::from(u16::from_be_bytes([read[0], read[1]]));
         poll_fn(move |cx: &mut Context<'_>| {
             loop {
+                if closing {
+                    if let Poll::Ready(closed) = stream.poll_close(cx) {
+                        return Poll::Ready(closed);
+                    }
+                    // A peer that does not take what ends the connection has it ended all the
+                    // same: the stream is let go of.
+                    let timer = idle.get_or_insert_with(|| runtime.sleep(server.idle));
+                    return if timer.as_mut().poll(cx).is_ready() { Poll::Ready(Ok(())) } else { Poll::Pending };
+                }
+                // What went over the connection.
+                let mut moved = false;
                 let mut progressed = false;
                 while let Poll::Ready(Some(answered)) = answering.poll_next_unpin(cx) {
                     if let Some(response) = answered {
@@ -288,7 +323,7 @@ impl Server {
                     match stream.poll_write(cx, &response[written..]) {
                         Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                         Poll::Ready(Ok(more)) => {
-                            (written, unflushed) = (written + more, true);
+                            (written, unflushed, moved) = (written + more, true, true);
                             if written == response.len() {
                                 outbox.pop_front();
                                 written = 0;
@@ -305,34 +340,39 @@ impl Server {
                         Poll::Pending => {}
                     }
                 }
-                while !ended && answering.len() < AT_A_TIME {
+                // The queries that were read are answered as far as there is room, and more is
+                // read only while there is room and no whole query waits.
+                let mut at = 0;
+                while answering.len() + outbox.len() < AT_A_TIME
+                    && let Some(length) = read.get(at..at + 2)
+                {
+                    let end = at + 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+                    let Some(query) = read.get(at + 2..end) else { break };
+                    answering.push(Box::pin(server.answer(query, peer, via)));
+                    (at, progressed) = (end, true);
+                }
+                read.drain(..at);
+                while !ended && answering.len() + outbox.len() < AT_A_TIME && !whole(&read) {
                     match stream.poll_read(cx, &mut chunk) {
                         Poll::Ready(Ok(0)) => ended = true,
                         Poll::Ready(Ok(len)) => {
                             read.extend_from_slice(&chunk[..len]);
-                            let mut at = 0;
-                            while let Some(length) = read.get(at..at + 2) {
-                                let end = at + 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
-                                let Some(query) = read.get(at + 2..end) else { break };
-                                answering.push(Box::pin(server.answer(query, peer, via)));
-                                at = end;
-                            }
-                            read.drain(..at);
-                            progressed = true;
+                            (moved, progressed) = (true, true);
                         }
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         Poll::Pending => break,
                     }
                 }
-                let busy = !answering.is_empty() || !outbox.is_empty() || unflushed;
-                if ended && !busy {
+                if ended && answering.is_empty() && outbox.is_empty() && !unflushed {
                     // The peer asks nothing more, and everything it asked is answered.
-                    return stream.poll_close(cx);
+                    (closing, idle) = (true, None);
+                    continue;
                 }
-                if busy {
+                if moved || !answering.is_empty() {
                     idle = None;
                 } else if idle.get_or_insert_with(|| runtime.sleep(server.idle)).as_mut().poll(cx).is_ready() {
-                    return stream.poll_close(cx);
+                    (closing, idle) = (true, None);
+                    continue;
                 }
                 if !progressed {
                     return Poll::Pending;
@@ -342,30 +382,52 @@ impl Server {
     }
 
     /// Takes whatever comes to a listener, and runs what `serve` makes of each connection,
-    /// until the listener fails. A connection that fails takes nobody else with it.
-    fn accept<F>(mut listener: Box<dyn Listener>, serve: impl Fn(Box<dyn Stream>, SocketAddr) -> F + Send) -> impl Future<Output = io::Result<()>> + Send
+    /// `connections` at a time at most, until the listener fails. A connection that fails
+    /// takes nobody else with it. When the host has nothing left for another connection, the
+    /// listener is left alone for a moment, and takes connections again after that.
+    fn accept<F>(mut listener: Box<dyn Listener>, runtime: Arc<dyn Runtime>, connections: usize, serve: impl Fn(Box<dyn Stream>, SocketAddr) -> F + Send) -> impl Future<Output = io::Result<()>> + Send
     where
         F: Future<Output = io::Result<()>> + Send + 'static,
     {
-        let mut connections: FuturesUnordered<BoxFuture<()>> = FuturesUnordered::new();
+        let mut serving: FuturesUnordered<BoxFuture<()>> = FuturesUnordered::new();
+        let mut pause: Option<BoxFuture<()>> = None;
         poll_fn(move |cx| {
             loop {
-                match listener.poll_accept(cx) {
-                    Poll::Ready(Ok((stream, peer))) => {
-                        let serving = serve(stream, peer);
-                        connections.push(Box::pin(async move {
-                            let _ = serving.await;
-                        }));
+                let mut progressed = false;
+                while let Poll::Ready(Some(())) = serving.poll_next_unpin(cx) {
+                    progressed = true;
+                }
+                if let Some(timer) = &mut pause {
+                    if timer.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
                     }
-                    // A connection that was gone before it was taken says nothing about the
-                    // listener.
-                    Poll::Ready(Err(error)) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => break,
+                    pause = None;
+                }
+                while serving.len() < connections {
+                    match listener.poll_accept(cx) {
+                        Poll::Ready(Ok((stream, peer))) => {
+                            let served = serve(stream, peer);
+                            serving.push(Box::pin(async move {
+                                let _ = served.await;
+                            }));
+                            progressed = true;
+                        }
+                        // A connection that was gone before it was taken says nothing about the
+                        // listener.
+                        Poll::Ready(Err(error)) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {}
+                        Poll::Ready(Err(error)) if exhausted(&error) => {
+                            pause = Some(runtime.sleep(PAUSE));
+                            progressed = true;
+                            break;
+                        }
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Pending => break,
+                    }
+                }
+                if !progressed {
+                    return Poll::Pending;
                 }
             }
-            while let Poll::Ready(Some(())) = connections.poll_next_unpin(cx) {}
-            Poll::Pending
         })
     }
 
@@ -378,7 +440,9 @@ impl Server {
         let mut config = (*config).clone();
         config.alpn_protocols = vec![b"dot".to_vec()];
         let config = Arc::new(config);
-        Server::accept(listener, move |stream, peer| {
+        // The handshake happens as the stream is read and written: a peer that sends nothing
+        // for it is a peer that asks nothing.
+        Server::accept(listener, runtime.clone(), self.connections, move |stream, peer| {
             let (server, config, runtime) = (server.clone(), config.clone(), runtime.clone());
             async move {
                 let stream = crate::transport::tls::TlsStream::server(stream, config)?;
@@ -396,7 +460,7 @@ impl Server {
         let mut config = (*config).clone();
         config.alpn_protocols = vec![b"h2".to_vec()];
         let (config, path): (Arc<rustls::ServerConfig>, Arc<str>) = (Arc::new(config), Arc::from(path));
-        Server::accept(listener, move |stream, peer| {
+        Server::accept(listener, runtime.clone(), self.connections, move |stream, peer| {
             let (server, config, path, runtime) = (server.clone(), config.clone(), path.clone(), runtime.clone());
             async move {
                 let stream = crate::transport::tls::TlsStream::server(stream, config)?;
@@ -417,34 +481,50 @@ mod http {
     use super::*;
     use crate::transport::http::MEDIA_TYPE;
     use crate::transport::https::{TokioIo, broken};
+    use crate::transport::within;
     use crate::wire::Data;
 
-    /// Answers the requests on one connection, any number at a time, until the peer ends it
-    /// or nothing was asked on it for as long as the server keeps a connection.
+    /// Answers the requests on one connection, as many at a time as the server answers on a
+    /// connection, until the peer ends it or nothing was asked on it for as long as the server
+    /// keeps a connection. The handshake has that long to come about too.
     pub(super) async fn serve(server: Server, stream: Box<dyn Stream>, peer: SocketAddr, path: Arc<str>, runtime: Arc<dyn Runtime>) -> io::Result<()> {
-        let mut connection = h2::server::handshake(TokioIo(stream)).await.map_err(broken)?;
+        let mut builder = h2::server::Builder::new();
+        builder.max_concurrent_streams(AT_A_TIME as u32);
+        let handshake = async { builder.handshake::<_, Bytes>(TokioIo(stream)).await.map_err(broken) };
+        let mut connection = within(&*runtime, server.idle, handshake).await?;
         let mut answering: FuturesUnordered<BoxFuture<()>> = FuturesUnordered::new();
-        let mut idle: Option<BoxFuture<()>> = None;
+        let mut timer: Option<BoxFuture<()>> = None;
         let mut closing = false;
         poll_fn(|cx| {
             loop {
                 match connection.poll_accept(cx) {
-                    Poll::Ready(Some(Ok((request, respond)))) => answering.push(Box::pin(answer(server.clone(), request, respond, peer, path.clone()))),
+                    Poll::Ready(Some(Ok((request, respond)))) => {
+                        answering.push(Box::pin(answer(server.clone(), request, respond, peer, path.clone(), runtime.clone())));
+                        if !closing {
+                            timer = None;
+                        }
+                    }
                     Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(broken(error))),
                     Poll::Ready(None) => return Poll::Ready(Ok(())),
                     Poll::Pending => break,
                 }
             }
             while let Poll::Ready(Some(())) = answering.poll_next_unpin(cx) {}
-            if !answering.is_empty() {
-                idle = None;
-            } else if !closing && idle.get_or_insert_with(|| runtime.sleep(server.idle)).as_mut().poll(cx).is_ready() {
-                // The peer is told to open no more streams, and the connection ends when
-                // those that are open are through.
-                connection.graceful_shutdown();
-                closing = true;
-                cx.waker().wake_by_ref();
+            if !answering.is_empty() && !closing {
+                timer = None;
+                return Poll::Pending;
             }
+            if timer.get_or_insert_with(|| runtime.sleep(server.idle)).as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // Once the peer was told to open no more streams, it has as long again to be through
+            // with those that are open: then the connection ends whatever is open.
+            if closing {
+                return Poll::Ready(Ok(()));
+            }
+            connection.graceful_shutdown();
+            (closing, timer) = (true, None);
+            cx.waker().wake_by_ref();
             Poll::Pending
         })
         .await
@@ -456,27 +536,43 @@ mod http {
         let _ = respond.send_response(response, true);
     }
 
-    /// Answers one request.
-    async fn answer(server: Server, request: Request<RecvStream>, mut respond: SendResponse<Bytes>, peer: SocketAddr, path: Arc<str>) {
+    /// Whether a value of `Content-Type` names the media type of a message of the DNS: the type
+    /// and its subtype without regard to case, with whatever parameters (RFC 9110, section
+    /// 8.3.1).
+    fn names_media_type(value: &HeaderValue) -> bool {
+        let Ok(value) = value.to_str() else { return false };
+        value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case(MEDIA_TYPE))
+    }
+
+    /// Answers one request. The client has as long as the server keeps an idle connection to
+    /// send the body of the request, and as long again to take the response.
+    async fn answer(server: Server, request: Request<RecvStream>, mut respond: SendResponse<Bytes>, peer: SocketAddr, path: Arc<str>, runtime: Arc<dyn Runtime>) {
         if request.uri().path() != &*path {
             return refuse(respond, StatusCode::NOT_FOUND);
         }
         let query = match *request.method() {
             Method::POST => {
-                if request.headers().get(header::CONTENT_TYPE).is_none_or(|kind| kind != MEDIA_TYPE) {
+                if !request.headers().get(header::CONTENT_TYPE).is_some_and(names_media_type) {
                     return refuse(respond, StatusCode::UNSUPPORTED_MEDIA_TYPE);
                 }
                 let mut body = request.into_body();
-                let mut query = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let Ok(chunk) = chunk else { return };
-                    let _ = body.flow_control().release_capacity(chunk.len());
-                    if query.len() + chunk.len() > MAX_MESSAGE {
-                        return refuse(respond, StatusCode::PAYLOAD_TOO_LARGE);
+                let read = async {
+                    let mut query = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.map_err(broken)?;
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        if query.len() + chunk.len() > MAX_MESSAGE {
+                            return Ok(None);
+                        }
+                        query.extend_from_slice(&chunk);
                     }
-                    query.extend_from_slice(&chunk);
+                    Ok(Some(query))
+                };
+                match within(&*runtime, server.idle, read).await {
+                    Ok(Some(query)) => query,
+                    Ok(None) => return refuse(respond, StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(_) => return respond.send_reset(h2::Reason::CANCEL),
                 }
-                query
             }
             Method::GET => {
                 let encoded = request.uri().query().and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("dns=")));
@@ -497,8 +593,27 @@ mod http {
         if let Some(seconds) = freshness(&response) {
             head = head.header(header::CACHE_CONTROL, HeaderValue::from_str(&format!("max-age={seconds}")).expect("a number in a header"));
         }
-        if let Ok(mut body) = respond.send_response(head.body(()).expect("a response with three headers"), false) {
-            let _ = body.send_data(Bytes::from(response), true);
+        let Ok(mut body) = respond.send_response(head.body(()).expect("a response with three headers"), false) else { return };
+        // The response goes out as the client gives room for it: what it does not take is not
+        // kept waiting beyond that.
+        let mut rest = Bytes::from(response);
+        let send = async {
+            while !rest.is_empty() {
+                body.reserve_capacity(rest.len());
+                match poll_fn(|cx| body.poll_capacity(cx)).await {
+                    Some(Ok(0)) => {}
+                    Some(Ok(room)) => {
+                        let part = rest.split_to(room.min(rest.len()));
+                        body.send_data(part, rest.is_empty()).map_err(broken)?;
+                    }
+                    Some(Err(error)) => return Err(broken(error)),
+                    None => return Err(io::ErrorKind::BrokenPipe.into()),
+                }
+            }
+            Ok(())
+        };
+        if within(&*runtime, server.idle, send).await.is_err() {
+            body.send_reset(h2::Reason::CANCEL);
         }
     }
 
@@ -547,6 +662,18 @@ mod http {
     }
 }
 
+/// Whether an error of a listener says that the host has nothing left for another connection
+/// at the moment: no descriptor, no buffer or no memory. The listener itself is fine.
+fn exhausted(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM];
+    #[cfg(windows)]
+    let codes = [windows_sys::Win32::Networking::WinSock::WSAEMFILE, windows_sys::Win32::Networking::WinSock::WSAENOBUFS];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    error.kind() == io::ErrorKind::OutOfMemory || error.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
 /// What bytes that reached the server are.
 enum Received {
     /// Nothing to answer.
@@ -564,6 +691,9 @@ fn receive(bytes: &[u8]) -> Received {
     }
     let refused = |query: &Message, rcode: Rcode| {
         let mut response = Message { rcode, ..Message::response_to(query) };
+        // A query of several questions is refused without them: so the refusal fits into the
+        // smallest datagram, whatever the query was.
+        response.questions = query.question().cloned().into_iter().collect();
         // The code of a refusal that only an OPT record can carry needs one.
         response.edns = (query.edns.is_some() || rcode.0 > 15).then(Edns::default);
         Received::Refused(response)
@@ -749,6 +879,74 @@ mod tests {
         let (_, response) = answered(&server, &query(None), Via::Tcp);
         assert_eq!((response.rcode, response.answers.len()), (Rcode::SERVFAIL, 0));
     }
+
+    #[test]
+    fn a_refusal_fits_into_the_smallest_datagram_whatever_the_query() {
+        let server = Server::new(|_: Query| async { unreachable!("a handler that is never asked") });
+        let mut many = query(Some(Edns::default()));
+        many.questions = (0..300).map(|index| Question::new(name(&format!("{index}.a-name-that-takes-room.example")), Type::A)).collect();
+        assert!(many.encode().unwrap().len() > UDP_MOST);
+        for (opcode, rcode) in [(Opcode::QUERY, Rcode::FORMERR), (Opcode::STATUS, Rcode::NOTIMP)] {
+            many.opcode = opcode;
+            let bytes = block_on(server.answer(&many.encode().unwrap(), peer(), Via::Udp)).unwrap();
+            let response = Message::parse(&bytes).unwrap();
+            assert!(bytes.len() <= UDP_PLAIN, "{}", bytes.len());
+            assert_eq!((response.id, response.rcode, response.questions.len()), (0x4321, rcode, 0));
+        }
+        // The one question of a query is said back.
+        let mut status = query(None);
+        status.opcode = Opcode::STATUS;
+        let response = Message::parse(&block_on(server.answer(&status.encode().unwrap(), peer(), Via::Udp)).unwrap()).unwrap();
+        assert_eq!((response.rcode, &response.questions), (Rcode::NOTIMP, &status.questions));
+    }
+
+    /// A connection on which the peer asks nothing, and which takes `stubborn` tries before it
+    /// is closed: none, for one whose peer never takes what ends it.
+    #[cfg(feature = "async-io")]
+    struct Slow {
+        stubborn: Option<usize>,
+    }
+
+    #[cfg(feature = "async-io")]
+    impl Stream for Slow {
+        fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match &mut self.stubborn {
+                Some(0) => return Poll::Ready(Ok(())),
+                Some(tries) => {
+                    *tries -= 1;
+                    cx.waker().wake_by_ref();
+                }
+                None => {}
+            }
+            Poll::Pending
+        }
+    }
+
+    #[cfg(feature = "async-io")]
+    #[test]
+    fn a_connection_that_takes_its_time_to_close_is_closed_once() {
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::io::AsyncIo);
+        let server = addressing().idle(Duration::from_millis(50));
+        let served = server.serve_stream(Box::new(Slow { stubborn: Some(3) }), peer(), Via::Tcp, runtime.clone());
+        assert!(async_io::block_on(served).is_ok());
+        // One whose peer never takes the end is let go of after as long again.
+        let started = std::time::Instant::now();
+        let served = server.serve_stream(Box::new(Slow { stubborn: None }), peer(), Via::Tcp, runtime);
+        assert!(async_io::block_on(served).is_ok());
+        assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+    }
 }
 
 #[cfg(all(test, feature = "doh", feature = "tokio"))]
@@ -835,11 +1033,10 @@ mod http_tests {
         }
     }
 
-    /// A server over HTTP/2 on a connection inside the program, and what a client sends
-    /// requests with. The server answers every question with one address, except for the
-    /// name `silent.example`, which it does not answer.
-    async fn serving(idle: Duration) -> h2::client::SendRequest<Bytes> {
-        let server = Server::new(|query: Query| async move {
+    /// A server that answers every question with one address, except for the name
+    /// `silent.example`, which it does not answer.
+    fn addressing(idle: Duration) -> Server {
+        Server::new(|query: Query| async move {
             if query.question().name == "silent.example".parse::<Name>().unwrap() {
                 return Reply::Drop;
             }
@@ -848,9 +1045,19 @@ mod http_tests {
             response.answers.push(Record::new(query.question().name.clone(), 120, Data::A("192.0.2.1".parse().unwrap())));
             Reply::Message(response)
         })
-        .idle(idle);
-        let (client, served) = connection();
-        tokio::spawn(http::serve(server, Box::new(served), "192.0.2.9:4242".parse().unwrap(), Arc::from("/dns-query"), Arc::new(Tokio)));
+        .idle(idle)
+    }
+
+    /// The server over HTTP/2 on one end of a connection inside the program, running.
+    fn served(idle: Duration, end: End) -> tokio::task::JoinHandle<io::Result<()>> {
+        tokio::spawn(http::serve(addressing(idle), Box::new(end), "192.0.2.9:4242".parse().unwrap(), Arc::from("/dns-query"), Arc::new(Tokio)))
+    }
+
+    /// A server over HTTP/2 on a connection inside the program, and what a client sends
+    /// requests with.
+    async fn serving(idle: Duration) -> h2::client::SendRequest<Bytes> {
+        let (client, end) = connection();
+        served(idle, end);
         let (sender, carried) = h2::client::handshake(TokioIo(Box::new(client))).await.unwrap();
         tokio::spawn(async move {
             let _ = carried.await;
@@ -947,6 +1154,60 @@ mod http_tests {
         assert_eq!(send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await.unwrap().0, StatusCode::OK);
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(send(&sender, post("/dns-query", MEDIA_TYPE), Some(question("www.example"))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_media_type_is_read_without_regard_to_case_and_parameters() {
+        let sender = serving(Duration::from_secs(10)).await;
+        let (status, _, body) = send(&sender, post("/dns-query", "Application/DNS-Message; charset=binary"), Some(question("www.example"))).await.unwrap();
+        assert_eq!((status, Message::parse(&body).unwrap().answers.len()), (StatusCode::OK, 1));
+        // So many requests at a time, and no more, are taken on a connection.
+        assert_eq!(sender.current_max_send_streams(), AT_A_TIME);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_shakes_hands_is_ended() {
+        let (_client, end) = connection();
+        let ended = tokio::time::timeout(Duration::from_secs(2), served(Duration::from_millis(100), end)).await.expect("a connection that the server ends").unwrap();
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_body_does_not_come_is_ended() {
+        let sender = serving(Duration::from_millis(100)).await;
+        let mut sender = sender.ready().await.unwrap();
+        let (response, _body) = sender.send_request(post("/dns-query", MEDIA_TYPE), false).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), response).await.expect("a request that the server ends");
+        assert_eq!(response.unwrap_err().reason(), Some(h2::Reason::CANCEL));
+    }
+
+    #[tokio::test]
+    async fn a_response_that_the_client_does_not_take_is_ended() {
+        let (client, end) = connection();
+        let _server = served(Duration::from_millis(100), end);
+        // The client gives no room for what comes to it.
+        let (sender, carried) = h2::client::Builder::new().initial_window_size(0).handshake::<_, Bytes>(TokioIo(Box::new(client))).await.unwrap();
+        tokio::spawn(async move {
+            let _ = carried.await;
+        });
+        let mut sender = sender.ready().await.unwrap();
+        let (response, mut body) = sender.send_request(post("/dns-query", MEDIA_TYPE), false).unwrap();
+        body.send_data(Bytes::from(question("www.example")), true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), response).await.unwrap().unwrap();
+        let mut body = response.into_body();
+        let ended = tokio::time::timeout(Duration::from_secs(2), body.data()).await.expect("a response that the server ends");
+        assert_eq!(ended.unwrap().unwrap_err().reason(), Some(h2::Reason::CANCEL));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_go_when_told_is_cut_off() {
+        let (client, end) = connection();
+        let server = served(Duration::from_millis(100), end);
+        // The client shakes hands and then reads and writes nothing more: it never answers
+        // what the server says when it ends the connection.
+        let (_sender, _carried) = h2::client::handshake(TokioIo(Box::new(client))).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), server).await.expect("a connection that the server ends").unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
     }
 
     #[test]

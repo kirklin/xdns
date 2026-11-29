@@ -353,6 +353,12 @@ async fn a_response_in_a_datagram_stays_within_what_the_client_takes() {
     assert!(datagram(address, &plain.encode().unwrap()).await.unwrap().truncated);
 }
 
+/// Writes one message to a connection, behind its length.
+async fn send_framed(stream: &mut TcpStream, message: &Message) {
+    let bytes = message.encode().unwrap();
+    stream.write_all(&[&(bytes.len() as u16).to_be_bytes()[..], &bytes].concat()).await.unwrap();
+}
+
 /// Reads one message from a connection.
 async fn framed(stream: &mut TcpStream) -> Message {
     let length = stream.read_u16().await.unwrap();
@@ -522,4 +528,148 @@ async fn the_driver_ends_when_the_last_resolver_is_gone() {
     drop(copy);
     tokio::time::timeout(Duration::from_secs(1), driver).await.unwrap().unwrap();
     assert_eq!(events.next().await, None);
+}
+
+#[tokio::test]
+async fn a_question_goes_on_when_the_resolver_it_was_asked_of_is_gone() {
+    let zone = Zone::with(vec![a("www.example", "192.0.2.1"), Record::new(name("www.example"), 300, Data::Txt(Txt::new(b"text")))]);
+    let address = serve_zone(&zone).await;
+    for kind in [Type::A, Type::TXT] {
+        let resolver = resolver(vec![plain(address)], quick());
+        let (query, text) = (resolver.query("www.example", kind), resolver.lookup_txt("www.example"));
+        drop(resolver);
+        assert!(query.await.unwrap().has_data(), "{kind}");
+        assert_eq!(text.await.unwrap(), [b"text".to_vec()]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_addresses_of_a_name_come_one_by_one_to_a_thread_outside_the_runtime() {
+    // The IPv6 addresses come a tenth of a second after the IPv4 ones.
+    let zone = Zone::with(vec![a("www.example", "192.0.2.1"), aaaa("www.example", "2001:db8::1")]);
+    let handler = zone.clone();
+    let address = serve(Serving::new(move |query: Query| {
+        let handler = handler.clone();
+        async move {
+            if query.question().kind == Type::AAAA {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            handler.answer(query)
+        }
+    }))
+    .await;
+    let resolver = resolver(vec![plain(address)], quick());
+    let mut addresses = resolver.addresses("www.example");
+    // A thread of the program's own, which knows nothing of Tokio.
+    let thread = std::thread::spawn(move || {
+        let started = Instant::now();
+        let first = addresses.blocking_next();
+        let took = started.elapsed();
+        ([first, addresses.blocking_next(), addresses.blocking_next()], took)
+    });
+    let (given, took) = tokio::task::spawn_blocking(move || thread.join()).await.unwrap().unwrap();
+    assert_eq!(given, [Some(Ok("192.0.2.1".parse().unwrap())), Some(Ok("2001:db8::1".parse().unwrap())), None]);
+    // The IPv4 address was held back for the IPv6 ones, and no longer than that.
+    assert!(took >= Duration::from_millis(40) && took < Duration::from_millis(100), "{took:?}");
+}
+
+#[tokio::test]
+async fn what_is_known_cannot_be_looked_at_without_a_type_or_without_a_driver() {
+    let zone = Zone::with(vec![a("www.example", "192.0.2.1")]);
+    let address = serve_zone(&zone).await;
+    let (resolver, driver) = Resolver::builder().system(false).scope(Scope::new(vec![plain(address)])).build(Tokio).unwrap();
+    let request = xdns::engine::Request::new(name("localhost"), Type::A);
+    assert!(resolver.try_ask(&request).unwrap()[0].has_data());
+    assert_eq!(resolver.try_ask(&request.clone().kinds(&[])), Err(Error::Invalid));
+    drop(driver);
+    assert_eq!(resolver.try_ask(&request), Err(Error::Closed));
+}
+
+#[tokio::test]
+async fn bindings_that_lead_round_or_contradict_themselves_are_passed_over() {
+    use xdns::wire::{Param, Svcb};
+    let https = |owner: &str, priority: u16, target: &str, params: Vec<Param>| Record::new(name(owner), 300, Data::Https(Svcb { priority, target: name(target), params }));
+    let zone = Zone::with(vec![
+        https("loop.example", 0, "back.example", Vec::new()),
+        https("back.example", 0, "loop.example", Vec::new()),
+        https("odd.example", 1, ".", vec![Param::NoDefaultAlpn]),
+        https("odd.example", 2, ".", vec![Param::Alpn(vec![b"h2".to_vec()]), Param::NoDefaultAlpn]),
+        https("only.example", 1, ".", vec![Param::NoDefaultAlpn]),
+    ]);
+    let address = serve_zone(&zone).await;
+    let resolver = resolver(vec![plain(address)], quick());
+    assert_eq!(resolver.lookup_https("loop.example").await, Err(Error::Aliases));
+    assert_eq!(zone.asked().len(), 2);
+    let bindings = resolver.lookup_https("odd.example").await.unwrap();
+    assert_eq!(bindings.iter().map(|binding| binding.binding.priority).collect::<Vec<_>>(), [2]);
+    assert_eq!(resolver.lookup_https("only.example").await, Err(Error::NoData));
+}
+
+#[tokio::test]
+async fn a_server_serves_so_many_connections_at_a_time() {
+    let zone = Zone::with(vec![a("www.example", "192.0.2.1")]);
+    let handler = zone.clone();
+    let address = serve(Serving::new(move |query| std::future::ready(handler.answer(query))).connections(1)).await;
+    let mut first = TcpStream::connect(address).await.unwrap();
+    send_framed(&mut first, &query("www.example", Type::A, 1)).await;
+    assert_eq!(framed(&mut first).await.id, 1);
+    // The second connection waits while the first is served.
+    let mut second = TcpStream::connect(address).await.unwrap();
+    send_framed(&mut second, &query("www.example", Type::A, 2)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(300), framed(&mut second)).await.is_err());
+    drop(first);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), framed(&mut second)).await.unwrap().id, 2);
+}
+
+#[tokio::test]
+async fn a_client_that_takes_no_responses_is_cut_off() {
+    let zone = Zone::with(vec![a("www.example", "192.0.2.1")]);
+    let handler = zone.clone();
+    let address = serve(Serving::new(move |query| std::future::ready(handler.answer(query))).idle(Duration::from_millis(300))).await;
+    let stream = TcpStream::connect(address).await.unwrap();
+    let message = query("www.example", Type::A, 7).encode().unwrap();
+    let mut chunk = Vec::new();
+    for _ in 0..2_000 {
+        chunk.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        chunk.extend_from_slice(&message);
+    }
+    // The client asks and asks and reads nothing: the server stops reading once it has as
+    // many responses waiting as it answers at a time, and ends the connection when they are
+    // not taken.
+    let (_reading, mut writing) = stream.into_split();
+    let flooding = async move {
+        loop {
+            if writing.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), flooding).await.expect("a connection that the server ends");
+}
+
+#[tokio::test]
+async fn a_connection_whose_query_was_given_up_is_ended_when_idle() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // A server that answers the first query, says it keeps the connection a tenth of a second
+    // when nothing is asked on it, and answers nothing more.
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let first = framed(&mut stream).await;
+        let mut response = Message::response_to(&first);
+        response.answers = vec![a("first.example", "192.0.2.1")];
+        response.edns = Some(Edns { options: vec![EdnsOption::KeepAlive(Some(1))], ..Edns::default() });
+        send_framed(&mut stream, &response).await;
+        framed(&mut stream).await;
+        let started = Instant::now();
+        assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 0);
+        started.elapsed()
+    });
+    let options = Options { timeout: Duration::from_millis(300), attempts: 1, ..Options::default() };
+    let resolver = resolver(vec![Server::tcp(address.ip()).port(address.port())], options);
+    assert!(resolver.query("first.example", Type::A).await.unwrap().has_data());
+    assert_eq!(resolver.query("second.example", Type::A).await, Err(Error::Timeout));
+    // Once the query is given up, nothing is asked on the connection, and it is ended.
+    let idle = tokio::time::timeout(Duration::from_secs(2), server).await.expect("a connection that the resolver ends").unwrap();
+    assert!(idle < Duration::from_millis(1_000), "{idle:?}");
 }

@@ -88,7 +88,7 @@ function main(): void {
   ];
   // The tests that need no network beyond the loopback.
   const tests = [
-    `cargo test --release --locked --workspace --all-features --lib --test engine --test loopback --test encrypted --test stack --test threaded 2>&1 | ${summary}`,
+    `cargo test --release --locked --workspace --all-features --lib --test engine --test loopback --test encrypted --test stack --test threaded --test descriptors 2>&1 | ${summary}`,
     `cargo test --release --locked --workspace --all-features --doc 2>&1 | ${summary}`,
     `cargo test --release --locked --no-default-features --lib --test engine 2>&1 | ${summary}`,
   ];

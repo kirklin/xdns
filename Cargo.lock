@@ -2427,6 +2427,7 @@ dependencies = [
  "socket2",
  "tcpip",
  "tokio",
+ "windows-sys 0.61.2",
  "xdns-wire",
 ]
 
