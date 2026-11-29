@@ -61,7 +61,7 @@ impl Runtime for Tcpip {
     }
 
     fn listen(&self, address: SocketAddr) -> io::Result<Box<dyn Listener>> {
-        Ok(Box::new(Listening { listener: self.stack.tcp_listen(local(address), ListenOptions::default())?, taking: FuturesUnordered::new() }))
+        Ok(Box::new(Listening { listener: self.stack.tcp_listen(local(address), ListenOptions::default())?, taking: FuturesUnordered::new(), family: address.ip() }))
     }
 
     fn sleep(&self, duration: Duration) -> BoxFuture<()> {
@@ -77,11 +77,11 @@ impl Runtime for Tcpip {
     }
 }
 
-/// The address a socket of the stack is known by: the address it is bound to, or the port on
-/// the unspecified address of the family of `family`, where the stack sends from whatever
-/// address of that family it has.
-fn address_of(socket: &UdpSocket, family: IpAddr) -> io::Result<SocketAddr> {
-    match socket.local() {
+/// The address a socket of the stack is known by, from what it is bound to: that address, or
+/// the port on the unspecified address of the family of `family`, where the stack takes and
+/// sends on whatever address of that family it has.
+fn known_by(local: Local, family: IpAddr) -> io::Result<SocketAddr> {
+    match local {
         Local::Addr(address) => Ok(address),
         Local::Port(port) => Ok(SocketAddr::new(if family.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, port)),
         Local::Any => Err(io::ErrorKind::AddrNotAvailable.into()),
@@ -134,7 +134,7 @@ impl Datagram for Connected {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        address_of(&self.socket, self.peer.ip())
+        known_by(self.socket.local(), self.peer.ip())
     }
 }
 
@@ -161,7 +161,7 @@ impl Socket for Bound {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        address_of(&self.socket, self.family)
+        known_by(self.socket.local(), self.family)
     }
 }
 
@@ -210,10 +210,12 @@ impl Stream for Connection {
 /// A connection that was taken, and who made it.
 type Taken = io::Result<(Box<dyn Stream>, SocketAddr)>;
 
-/// A listener of the stack, with the connections whose handshakes are under way.
+/// A listener of the stack, with the connections whose handshakes are under way, and an
+/// address of the family it was made for.
 struct Listening {
     listener: TcpListener,
     taking: FuturesUnordered<BoxFuture<Taken>>,
+    family: IpAddr,
 }
 
 impl Listener for Listening {
@@ -237,10 +239,6 @@ impl Listener for Listening {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        match self.listener.local() {
-            Local::Addr(address) => Ok(address),
-            Local::Port(port) => Ok(SocketAddr::from(([0, 0, 0, 0], port))),
-            Local::Any => Ok(SocketAddr::from(([0, 0, 0, 0], 0))),
-        }
+        known_by(self.listener.local(), self.family)
     }
 }

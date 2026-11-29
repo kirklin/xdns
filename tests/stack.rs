@@ -81,6 +81,7 @@ async fn a_socket_of_a_stack_is_of_the_family_of_where_it_sends() {
     }
     for (local, family) in [("0.0.0.0:5300", "0.0.0.0:5300"), ("[::]:5301", "[::]:5301"), ("10.9.0.3:5302", "10.9.0.3:5302")] {
         assert_eq!(runtime.bind_udp(local.parse().unwrap()).unwrap().local_addr().unwrap().to_string(), family, "{local}");
+        assert_eq!(runtime.listen(local.parse().unwrap()).unwrap().local_addr().unwrap().to_string(), family, "{local}");
     }
 }
 
