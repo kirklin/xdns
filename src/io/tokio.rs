@@ -80,12 +80,26 @@ impl Datagram for Connected {
             let Poll::Ready(woken) = waiting.as_mut().poll(cx) else { return Poll::Pending };
             *ready = None;
             if woken?.is_error() {
-                if let Some(error) = self.socket.take_error()? {
+                // The error is taken under the news that told of it, and that news is cleared
+                // with it, or the wait would end at once again and again. News of an error that
+                // comes after is not cleared with it: it wakes the next wait.
+                let (mut taken, mut looked) = (None, false);
+                let cleared = self.socket.try_io(Interest::ERROR, || {
+                    looked = true;
+                    taken = self.socket.take_error()?;
+                    Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock))
+                });
+                if !looked {
+                    taken = self.socket.take_error()?;
+                }
+                if let Some(error) = taken {
                     return Poll::Ready(Err(error));
                 }
-                // What woke the wait is gone: Tokio is told so, or the wait would end at once
-                // again and again.
-                let _ = self.socket.try_io(Interest::ERROR, || Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock)));
+                if let Err(error) = cleared
+                    && error.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Poll::Ready(Err(error));
+                }
             }
         }
     }
