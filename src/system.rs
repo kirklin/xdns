@@ -187,9 +187,12 @@ impl Follow for System {
         if changed {
             self.options = options(self.base.options.clone());
         }
-        while self.check.get_or_insert_with(|| runtime.sleep(FILES_CHECK)).as_mut().poll(cx).is_ready() {
-            self.check = None;
+        // The files are looked at once each time the timer runs out, and the next timer is set
+        // to wake the driver for the next look.
+        if self.check.get_or_insert_with(|| runtime.sleep(FILES_CHECK)).as_mut().poll(cx).is_ready() {
             changed |= self.refresh();
+            let mut next = runtime.sleep(FILES_CHECK);
+            self.check = next.as_mut().poll(cx).is_pending().then_some(next);
         }
         if changed { Poll::Ready(self.config()) } else { Poll::Pending }
     }
@@ -240,6 +243,45 @@ mod tests {
         // The watcher of the system has failed.
         system.resolvers = None;
         assert_eq!(system.config().scopes, before.scopes);
+    }
+
+    /// A runtime whose timers run out as soon as they are set, and which has no network.
+    struct Hasty;
+
+    impl Runtime for Hasty {
+        fn udp(&self, _: std::net::SocketAddr, _: Option<u32>) -> io::Result<Box<dyn crate::io::Datagram>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn tcp(&self, _: std::net::SocketAddr, _: Option<u32>) -> BoxFuture<io::Result<Box<dyn crate::io::Stream>>> {
+            Box::pin(std::future::ready(Err(io::ErrorKind::Unsupported.into())))
+        }
+
+        fn bind_udp(&self, _: std::net::SocketAddr) -> io::Result<Box<dyn crate::io::Socket>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn listen(&self, _: std::net::SocketAddr) -> io::Result<Box<dyn crate::io::Listener>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn sleep(&self, _: Duration) -> BoxFuture<()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    #[test]
+    fn the_files_are_looked_at_once_however_quick_the_timers() {
+        let mut system = System::new(Config::default()).unwrap();
+        let (done, looked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            for _ in 0..3 {
+                let _ = system.poll_change(&mut cx, &Hasty);
+            }
+            done.send(()).unwrap();
+        });
+        assert_eq!(looked.recv_timeout(Duration::from_secs(2)), Ok(()));
     }
 
     #[cfg(unix)]
